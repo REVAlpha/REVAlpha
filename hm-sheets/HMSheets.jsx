@@ -1,0 +1,3413 @@
+import React, { useState, useEffect, useMemo, useRef, useCallback, memo } from "react";
+import { createRoot } from "react-dom/client";
+import {
+  ResponsiveContainer, BarChart, Bar, LineChart, Line, AreaChart, Area, PieChart, Pie, Cell as PieCell,
+  ScatterChart, Scatter, XAxis, YAxis, ZAxis, CartesianGrid, Tooltip, Legend,
+} from "recharts";
+import {
+  Search, Mic, MicOff, Undo2, Redo2, Upload, Download, Bold, Italic, AlignLeft, AlignCenter, AlignRight,
+  Palette, IndianRupee, DollarSign, Percent, CheckSquare, Tag, BarChart3, Bot, Table2, MessageCircle, Moon, Sun,
+  Plus, X, Copy, Trash2, Pencil, ChevronDown, ChevronRight, Sparkles, Send, Lock, Filter, ArrowDownAZ, ArrowUpAZ,
+  Scissors, ClipboardPaste, Eraser, Rows3, Columns3, SlidersHorizontal, Target, ScanEye, ShieldCheck, History,
+  Presentation, GitCompare, RotateCcw, Save, FileSpreadsheet, FileJson, FileText, FilePlus2, Wand2, Hash,
+  AlertTriangle, CircleDot, Info, Check, Replace, ListFilter, PaintBucket, Type, Gauge, Camera, Eye, EyeOff,
+  LayoutPanelLeft, PanelBottom, PanelRight, Command, Keyboard, CornerDownLeft, Image as ImageIcon, LineChart as LineIcon,
+  PieChart as PieIcon, AreaChart as AreaIcon, ScatterChart as ScatterIcon, Calculator, Snowflake, Split, CopyMinus, Highlighter,
+  ArrowDownToLine, Languages, Zap,
+} from "lucide-react";
+import * as XLSX from "xlsx";
+/* =====================================================================
+ * HM Sheets — Hospitality Minds
+ * Single-file React app. Section 1: spreadsheet engine (no eval()).
+ * Tokenizer -> recursive-descent AST parser -> lazy memoized evaluator
+ * with spill support, dependency graph and DFS cycle detection.
+ * ===================================================================== */
+
+/* ---------- addresses ---------- */
+const colName = (c) => { let s = ""; let n = c + 1; while (n > 0) { const m = (n - 1) % 26; s = String.fromCharCode(65 + m) + s; n = Math.floor((n - 1) / 26); } return s; };
+const colIndex = (s) => { let c = 0; for (const ch of s.toUpperCase()) c = c * 26 + (ch.charCodeAt(0) - 64); return c - 1; };
+const A = (r, c) => colName(c) + (r + 1);
+const parseA1 = (a) => { const m = /^\$?([A-Za-z]{1,3})\$?(\d+)$/.exec(String(a).trim()); if (!m) return null; return { r: +m[2] - 1, c: colIndex(m[1]) }; };
+const parseRangeA1 = (s) => {
+  const t = String(s).trim(); const parts = t.split(":");
+  const a = parseA1(parts[0]); if (!a) return null;
+  const b = parts[1] ? parseA1(parts[1]) : a; if (!b) return null;
+  return { r1: Math.min(a.r, b.r), c1: Math.min(a.c, b.c), r2: Math.max(a.r, b.r), c2: Math.max(a.c, b.c) };
+};
+const rangeA1 = (g) => (g.r1 === g.r2 && g.c1 === g.c2 ? A(g.r1, g.c1) : A(g.r1, g.c1) + ":" + A(g.r2, g.c2));
+const isFormula = (raw) => typeof raw === "string" && raw.length > 1 && raw[0] === "=";
+const quoteSheet = (name) => (/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) && !/^[A-Za-z]{1,3}\d+$/.test(name) ? name : "'" + name.replace(/'/g, "''") + "'");
+
+/* ---------- values ---------- */
+class FErr { constructor(code, msg) { this.err = code; this.msg = msg || ""; } toString() { return this.err; } }
+const ERR = (code, msg) => new FErr(code, msg);
+const isErr = (v) => v instanceof FErr;
+const isArr = (v) => Array.isArray(v) && Array.isArray(v[0]);
+const isSpark = (v) => v && typeof v === "object" && v.spark;
+const ERROR_CODES = ["#DIV/0!", "#REF!", "#VALUE!", "#NAME?", "#CIRCULAR!", "#SPILL!", "#N/A", "#NUM!", "#ERROR!"];
+
+const parseLiteral = (raw) => {
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw === "number" || typeof raw === "boolean") return raw;
+  const s = String(raw);
+  if (s === "") return null;
+  const t = s.trim();
+  if (/^(true|false)$/i.test(t)) return /^true$/i.test(t);
+  const pm = /^([-+]?)[₹$]?\s?([\d,]*\.?\d+(?:[eE][-+]?\d+)?)\s*(%?)$/.exec(t);
+  if (pm && /\d/.test(pm[2]) && (pm[2].indexOf(",") < 0 || /^\d{1,3}(,\d{2,3})*(\.\d+)?$/.test(pm[2]))) {
+    let n = parseFloat(pm[2].replace(/,/g, "")); if (pm[1] === "-") n = -n; if (pm[3]) n /= 100; return n;
+  }
+  if (ERROR_CODES.includes(t.toUpperCase())) return ERR(t.toUpperCase());
+  return s;
+};
+
+/* ---------- tokenizer ---------- */
+const REF_RE = /^(\$?)([A-Za-z]{1,3})(\$?)(\d+)/;
+const ID_RE = /^[A-Za-z_\\][A-Za-z0-9_.]*/;
+function mkRef(sheet, sheetText, m, s, e) {
+  return { t: "ref", sheet, sheetText, ac: m[1] === "$", c: colIndex(m[2]), ar: m[3] === "$", r: +m[4] - 1, s, e };
+}
+function tokenize(src) {
+  const toks = []; let i = 0; const n = src.length;
+  while (i < n) {
+    const ch = src[i];
+    if (ch === " " || ch === "\t" || ch === "\n" || ch === "\r") { i++; continue; }
+    const start = i; const rest = src.slice(i);
+    if (ch === '"') {
+      let s = ""; i++; let closed = false;
+      while (i < n) { if (src[i] === '"') { if (src[i + 1] === '"') { s += '"'; i += 2; continue; } i++; closed = true; break; } s += src[i++]; }
+      if (!closed) throw ERR("#ERROR!", "Unclosed text in quotes");
+      toks.push({ t: "str", v: s, s: start, e: i }); continue;
+    }
+    if (ch === "'") {
+      const m = /^'((?:[^']|'')+)'!/.exec(rest);
+      if (!m) throw ERR("#ERROR!", "Bad sheet reference");
+      const after = rest.slice(m[0].length); const rm = REF_RE.exec(after);
+      if (!rm) throw ERR("#REF!", "Bad reference after sheet name");
+      const len = m[0].length + rm[0].length;
+      toks.push(mkRef(m[1].replace(/''/g, "'"), m[0], rm, start, start + len)); i += len; continue;
+    }
+    if (ch === "#") {
+      const m = /^#(REF!|DIV\/0!|VALUE!|NAME\?|N\/A|NUM!|CIRCULAR!|SPILL!|ERROR!)/i.exec(rest);
+      if (!m) throw ERR("#ERROR!", "Unexpected #");
+      toks.push({ t: "err", v: m[0].toUpperCase(), s: start, e: start + m[0].length }); i += m[0].length; continue;
+    }
+    const nm = /^(\d+\.?\d*|\.\d+)([eE][-+]?\d+)?/.exec(rest);
+    if (nm && !/^[A-Za-z_]/.test(rest.slice(nm[0].length))) { toks.push({ t: "num", v: parseFloat(nm[0]), s: start, e: start + nm[0].length }); i += nm[0].length; continue; }
+    if (ch === "$") {
+      const rm = REF_RE.exec(rest); if (!rm) throw ERR("#ERROR!", "Bad $ reference");
+      toks.push(mkRef(null, "", rm, start, start + rm[0].length)); i += rm[0].length; continue;
+    }
+    if (/[A-Za-z_\\]/.test(ch)) {
+      const rm = REF_RE.exec(rest);
+      if (rm && !/^[A-Za-z0-9_.(!]/.test(rest.slice(rm[0].length)) && colIndex(rm[2]) < 16384) {
+        toks.push(mkRef(null, "", rm, start, start + rm[0].length)); i += rm[0].length; continue;
+      }
+      const im = ID_RE.exec(rest); const id = im[0]; let j = i + id.length;
+      if (src[j] === "!") {
+        const rm2 = REF_RE.exec(src.slice(j + 1));
+        if (!rm2) throw ERR("#REF!", "Bad reference after sheet name");
+        const len = id.length + 1 + rm2[0].length;
+        toks.push(mkRef(id, id + "!", rm2, start, start + len)); i += len; continue;
+      }
+      let k = j; while (src[k] === " ") k++;
+      if (src[k] === "(") { toks.push({ t: "func", v: id.toUpperCase(), s: start, e: j }); i = j; continue; }
+      if (/^(TRUE|FALSE)$/i.test(id)) { toks.push({ t: "bool", v: /^TRUE$/i.test(id), s: start, e: j }); i = j; continue; }
+      toks.push({ t: "name", v: id, s: start, e: j }); i = j; continue;
+    }
+    const two = src.substr(i, 2);
+    if (two === "<=" || two === ">=" || two === "<>") { toks.push({ t: "op", v: two, s: start, e: i + 2 }); i += 2; continue; }
+    if ("+-*/^&=<>%".includes(ch)) { toks.push({ t: "op", v: ch, s: start, e: i + 1 }); i++; continue; }
+    if (ch === "(") { toks.push({ t: "lp", s: start, e: i + 1 }); i++; continue; }
+    if (ch === ")") { toks.push({ t: "rp", s: start, e: i + 1 }); i++; continue; }
+    if (ch === "," || ch === ";") { toks.push({ t: "comma", s: start, e: i + 1 }); i++; continue; }
+    if (ch === ":") { toks.push({ t: "colon", s: start, e: i + 1 }); i++; continue; }
+    if (ch === "{" || ch === "}") throw ERR("#ERROR!", "Array constants are not supported");
+    throw ERR("#ERROR!", "Unexpected character " + ch);
+  }
+  return toks;
+}
+
+/* ---------- parser ---------- */
+function parseFormulaBody(src) {
+  const toks = tokenize(src); let p = 0;
+  const peek = () => toks[p]; const next = () => toks[p++];
+  const isOp = (v) => toks[p] && toks[p].t === "op" && toks[p].v === v;
+  const fail = (m) => { throw ERR("#ERROR!", m); };
+  function comparison() {
+    let l = concat();
+    while (toks[p] && toks[p].t === "op" && ["=", "<>", "<", ">", "<=", ">="].includes(toks[p].v)) { const op = next().v; const r = concat(); l = { type: "bin", op, l, r, s: l.s, e: r.e }; }
+    return l;
+  }
+  function concat() { let l = additive(); while (isOp("&")) { next(); const r = additive(); l = { type: "bin", op: "&", l, r, s: l.s, e: r.e }; } return l; }
+  function additive() { let l = mult(); while (isOp("+") || isOp("-")) { const op = next().v; const r = mult(); l = { type: "bin", op, l, r, s: l.s, e: r.e }; } return l; }
+  function mult() { let l = power(); while (isOp("*") || isOp("/")) { const op = next().v; const r = power(); l = { type: "bin", op, l, r, s: l.s, e: r.e }; } return l; }
+  function power() { let l = unary(); while (isOp("^")) { next(); const r = unary(); l = { type: "bin", op: "^", l, r, s: l.s, e: r.e }; } return l; }
+  function unary() {
+    if (isOp("-") || isOp("+")) { const t = next(); const a = unary(); return { type: "un", op: t.v, a, s: t.s, e: a.e }; }
+    return postfix();
+  }
+  function postfix() { let a = primary(); while (isOp("%")) { const t = next(); a = { type: "pct", a, s: a.s, e: t.e }; } return a; }
+  function primary() {
+    const t = next(); if (!t) fail("Formula ends too early");
+    switch (t.t) {
+      case "num": return { type: "num", v: t.v, s: t.s, e: t.e };
+      case "str": return { type: "str", v: t.v, s: t.s, e: t.e };
+      case "bool": return { type: "bool", v: t.v, s: t.s, e: t.e };
+      case "err": return { type: "err", v: t.v, s: t.s, e: t.e };
+      case "ref": {
+        if (peek() && peek().t === "colon") {
+          next(); const b = next(); if (!b || b.t !== "ref") fail("Range needs two cell references");
+          return { type: "range", sheet: t.sheet, r1: Math.min(t.r, b.r), c1: Math.min(t.c, b.c), r2: Math.max(t.r, b.r), c2: Math.max(t.c, b.c), s: t.s, e: b.e };
+        }
+        return { type: "ref", sheet: t.sheet, r: t.r, c: t.c, s: t.s, e: t.e };
+      }
+      case "name": return { type: "name", name: t.v, s: t.s, e: t.e };
+      case "func": {
+        const lp = next(); if (!lp || lp.t !== "lp") fail("Expected (");
+        const args = [];
+        if (peek() && peek().t === "rp") { const rp = next(); return { type: "call", name: t.v, args, s: t.s, e: rp.e }; }
+        for (;;) {
+          if (peek() && (peek().t === "comma" || peek().t === "rp")) args.push({ type: "empty", s: peek().s, e: peek().s });
+          else args.push(comparison());
+          const sep = next(); if (!sep) fail("Missing )");
+          if (sep.t === "rp") return { type: "call", name: t.v, args, s: t.s, e: sep.e };
+          if (sep.t !== "comma") fail("Expected , or )");
+        }
+      }
+      case "lp": { const e = comparison(); const rp = next(); if (!rp || rp.t !== "rp") fail("Missing )"); return { ...e, paren: true, s: t.s, e: rp.e }; }
+      default: fail("Unexpected token");
+    }
+  }
+  if (!toks.length) fail("Empty formula");
+  const ast = comparison();
+  if (p < toks.length) fail("Unexpected text after formula");
+  return ast;
+}
+const AST_CACHE = new Map();
+function parseCached(body) {
+  let v = AST_CACHE.get(body);
+  if (v === undefined) { try { v = parseFormulaBody(body); } catch (e) { v = { type: "perr", err: isErr(e) ? e : ERR("#ERROR!", String(e)) }; } if (AST_CACHE.size > 5000) AST_CACHE.clear(); AST_CACHE.set(body, v); }
+  return v;
+}
+
+/* ---------- formula rewriting (fill, paste, insert/delete, rename) ---------- */
+function rewriteFormula(raw, mapRef) {
+  if (!isFormula(raw)) return raw;
+  const body = raw.slice(1); let toks;
+  try { toks = tokenize(body); } catch (e) { return raw; }
+  let out = ""; let last = 0;
+  for (let i = 0; i < toks.length; i++) {
+    const t = toks[i]; if (t.t !== "ref") continue;
+    const isRange = toks[i + 1] && toks[i + 1].t === "colon" && toks[i + 2] && toks[i + 2].t === "ref";
+    if (isRange) {
+      const b = toks[i + 2]; const res = mapRef(t, b);
+      out += body.slice(last, t.s);
+      if (!res) out += "#REF!"; else out += refText(res[0], t) + ":" + refText(res[1], { ...b, sheetText: "" });
+      last = b.e; i += 2;
+    } else {
+      const res = mapRef(t, null); out += body.slice(last, t.s);
+      out += res ? refText(res[0], t) : "#REF!"; last = t.e;
+    }
+  }
+  out += body.slice(last);
+  return "=" + out;
+}
+function refText(n, tok) {
+  const sheetText = n.sheetText !== undefined ? n.sheetText : tok.sheetText || "";
+  return sheetText + (tok.ac ? "$" : "") + colName(n.c) + (tok.ar ? "$" : "") + (n.r + 1);
+}
+function shiftFormula(raw, dr, dc) {
+  return rewriteFormula(raw, (a, b) => {
+    const sh = (t) => ({ r: t.ar ? t.r : t.r + dr, c: t.ac ? t.c : t.c + dc });
+    const x = sh(a); if (x.r < 0 || x.c < 0) return null;
+    if (!b) return [x];
+    const y = sh(b); if (y.r < 0 || y.c < 0) return null;
+    return [x, y];
+  });
+}
+/* axis: 'row'|'col', at index, count (+ insert / - delete). targetSheet is name; sheetOfFormula is the sheet holding formula */
+function adjustForStructure(raw, targetSheet, sheetOfFormula, axis, at, count) {
+  return rewriteFormula(raw, (a, b) => {
+    const sheetName = a.sheet || sheetOfFormula;
+    if (sheetName.toLowerCase() !== targetSheet.toLowerCase()) return b ? [{ r: a.r, c: a.c }, { r: b.r, c: b.c }] : [{ r: a.r, c: a.c }];
+    const key = axis === "row" ? "r" : "c";
+    const move = (t, role) => {
+      const v = t[key]; const o = { r: t.r, c: t.c };
+      if (count > 0) { if (v >= at) o[key] = v + count; return o; }
+      const del = -count;
+      if (v < at) return o;
+      if (v >= at + del) { o[key] = v - del; return o; }
+      if (role === "single") return null;
+      o[key] = role === "start" ? at : at - 1; return o;
+    };
+    if (!b) { const x = move(a, "single"); return x ? [x] : null; }
+    const x = move(a, "start"); const y = move(b, "end");
+    if (!x || !y || y[key] < x[key]) return null;
+    return [x, y];
+  });
+}
+function renameSheetInFormula(raw, oldName, newName) {
+  return rewriteFormula(raw, (a, b) => {
+    const st = a.sheet && a.sheet.toLowerCase() === oldName.toLowerCase() ? quoteSheet(newName) + "!" : undefined;
+    const x = { r: a.r, c: a.c }; if (st !== undefined) x.sheetText = st;
+    return b ? [x, { r: b.r, c: b.c }] : [x];
+  });
+}
+/* R1C1-style signature for consistency checks */
+function formulaSignature(raw, r, c) {
+  if (!isFormula(raw)) return null;
+  const body = raw.slice(1); let toks;
+  try { toks = tokenize(body); } catch (e) { return raw; }
+  return toks.map((t) => {
+    if (t.t === "ref") return (t.sheetText || "") + (t.ar ? "R" + t.r : "R[" + (t.r - r) + "]") + (t.ac ? "C" + t.c : "C[" + (t.c - c) + "]");
+    if (t.t === "num") return "#n" + t.v;
+    if (t.t === "str") return JSON.stringify(t.v);
+    return t.v !== undefined ? String(t.v).toUpperCase() : t.t;
+  }).join(" ");
+}
+function formulaNumericLiterals(raw) {
+  if (!isFormula(raw)) return [];
+  try { return tokenize(raw.slice(1)).filter((t) => t.t === "num").map((t) => t.v); } catch (e) { return []; }
+}
+
+/* ---------- coercion ---------- */
+const toNum = (v) => {
+  if (isErr(v)) return v;
+  if (v === null || v === undefined || v === "") return 0;
+  if (typeof v === "number") return v;
+  if (typeof v === "boolean") return v ? 1 : 0;
+  if (isSpark(v)) return ERR("#VALUE!");
+  const p = parseLiteral(v);
+  if (typeof p === "number") return p;
+  return ERR("#VALUE!", "Expected a number, got text");
+};
+const toStr = (v) => {
+  if (v === null || v === undefined) return "";
+  if (typeof v === "boolean") return v ? "TRUE" : "FALSE";
+  if (typeof v === "number") return String(+v.toPrecision(15));
+  if (isErr(v)) return v.err;
+  return String(v);
+};
+const toBool = (v) => {
+  if (isErr(v)) return v;
+  if (typeof v === "boolean") return v;
+  if (v === null || v === "") return false;
+  if (typeof v === "number") return v !== 0;
+  const s = String(v).toUpperCase(); if (s === "TRUE") return true; if (s === "FALSE") return false;
+  return ERR("#VALUE!");
+};
+const as2D = (v) => (isArr(v) ? v : [[v]]);
+const flat = (v) => (isArr(v) ? v.flat() : [v]);
+const firstErr = (list) => { for (const x of list) if (isErr(x)) return x; return null; };
+
+/* ---------- criteria (COUNTIF/SUMIF) ---------- */
+function makeCriterion(crit) {
+  if (typeof crit === "number") return (v) => typeof v === "number" ? v === crit : (typeof v === "string" && parseLiteral(v) === crit);
+  if (typeof crit === "boolean") return (v) => v === crit;
+  const s = toStr(crit);
+  const m = /^(<=|>=|<>|=|<|>)?(.*)$/s.exec(s); const op = m[1] || "="; const rhs = m[2];
+  const rn = rhs === "" ? null : parseLiteral(rhs);
+  if (typeof rn === "number") {
+    return (v) => {
+      const x = typeof v === "number" ? v : (typeof v === "string" ? parseLiteral(v) : null);
+      if (typeof x !== "number") return op === "<>";
+      switch (op) { case "=": return x === rn; case "<>": return x !== rn; case "<": return x < rn; case ">": return x > rn; case "<=": return x <= rn; case ">=": return x >= rn; default: return false; }
+    };
+  }
+  if (rhs === "") return (v) => (op === "<>" ? !(v === null || v === "") : (v === null || v === ""));
+  const re = /[*?]/.test(rhs) ? new RegExp("^" + rhs.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".") + "$", "is") : null;
+  const low = rhs.toLowerCase();
+  const eq = (v) => { const sv = toStr(v); return re ? re.test(sv) : sv.toLowerCase() === low; };
+  switch (op) {
+    case "=": return eq; case "<>": return (v) => !eq(v);
+    default: return (v) => { const sv = toStr(v).toLowerCase(); if (typeof v === "number") return false; return op === "<" ? sv < low : op === ">" ? sv > low : op === "<=" ? sv <= low : sv >= low; };
+  }
+}
+
+/* ---------- comparison & arithmetic ---------- */
+function cmp(a, b) {
+  const ta = a === null ? (typeof b === "string" ? "s" : "n") : typeof a === "number" ? "n" : typeof a === "boolean" ? "b" : "s";
+  const tb = b === null ? (typeof a === "string" ? "s" : "n") : typeof b === "number" ? "n" : typeof b === "boolean" ? "b" : "s";
+  const rank = { n: 0, s: 1, b: 2 };
+  if (ta !== tb) return rank[ta] - rank[tb];
+  if (ta === "n") { const x = a === null ? 0 : a; const y = b === null ? 0 : b; return x < y ? -1 : x > y ? 1 : 0; }
+  if (ta === "b") return (a ? 1 : 0) - (b ? 1 : 0);
+  const x = toStr(a).toLowerCase(); const y = toStr(b).toLowerCase(); return x < y ? -1 : x > y ? 1 : 0;
+}
+function binScalar(op, a, b) {
+  if (isErr(a)) return a; if (isErr(b)) return b;
+  switch (op) {
+    case "&": return toStr(a) + toStr(b);
+    case "=": return cmp(a, b) === 0; case "<>": return cmp(a, b) !== 0;
+    case "<": return cmp(a, b) < 0; case ">": return cmp(a, b) > 0;
+    case "<=": return cmp(a, b) <= 0; case ">=": return cmp(a, b) >= 0;
+    default: {
+      const x = toNum(a); if (isErr(x)) return x; const y = toNum(b); if (isErr(y)) return y;
+      switch (op) {
+        case "+": return x + y; case "-": return x - y; case "*": return x * y;
+        case "/": return y === 0 ? ERR("#DIV/0!", "Division by zero") : x / y;
+        case "^": { const r = Math.pow(x, y); return Number.isFinite(r) ? r : ERR("#NUM!"); }
+        default: return ERR("#VALUE!");
+      }
+    }
+  }
+}
+function broadcast(a, b, fn) {
+  if (!isArr(a) && !isArr(b)) return fn(a, b);
+  const A2 = as2D(a), B2 = as2D(b);
+  const rows = Math.max(A2.length, B2.length), cols = Math.max(A2[0].length, B2[0].length);
+  const out = [];
+  for (let i = 0; i < rows; i++) {
+    const row = [];
+    for (let j = 0; j < cols; j++) {
+      const ra = A2.length === 1 ? A2[0] : A2[i]; const rb = B2.length === 1 ? B2[0] : B2[i];
+      const va = ra ? (ra.length === 1 ? ra[0] : ra[j]) : undefined; const vb = rb ? (rb.length === 1 ? rb[0] : rb[j]) : undefined;
+      row.push(va === undefined || vb === undefined ? ERR("#N/A") : fn(va, vb));
+    }
+    out.push(row);
+  }
+  return out;
+}
+const mapArr = (v, fn) => (isArr(v) ? v.map((row) => row.map(fn)) : fn(v));
+
+/* ---------- dates ---------- */
+const EXCEL_EPOCH = Date.UTC(1899, 11, 30);
+const serialFromDate = (d) => Math.floor((Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()) - EXCEL_EPOCH) / 86400000);
+const dateFromSerial = (n) => new Date(EXCEL_EPOCH + Math.round(n) * 86400000);
+
+/* ---------- function library ---------- */
+const numsOf = (args) => {
+  const out = [];
+  for (const a of args) {
+    if (isArr(a)) { for (const v of a.flat()) { if (isErr(v)) return v; if (typeof v === "number") out.push(v); } }
+    else { if (a === null || a === undefined) continue; const n = toNum(a); if (isErr(n)) return n; out.push(n); }
+  }
+  return out;
+};
+const withNums = (fn) => (args) => { const n = numsOf(args); return isErr(n) ? n : fn(n); };
+const scalar1 = (fn) => (args) => { const v = args[0]; return mapArr(v, (x) => (isErr(x) ? x : fn(x, args))); };
+const roundTo = (x, d, mode) => { const f = Math.pow(10, d); const y = x * f; const r = mode === "up" ? Math.sign(y) * Math.ceil(Math.abs(y) - 1e-9) : mode === "down" ? Math.sign(y) * Math.floor(Math.abs(y) + 1e-9) : Math.sign(y) * Math.round(Math.abs(y) + 1e-9); return r / f; };
+function criteriaPairs(args, start) {
+  const pairs = [];
+  for (let i = start; i + 1 < args.length; i += 2) pairs.push([as2D(args[i]), makeCriterion(isArr(args[i + 1]) ? args[i + 1][0][0] : args[i + 1])]);
+  return pairs;
+}
+const matchesAll = (pairs, i, j) => pairs.every(([rng, f]) => rng[i] !== undefined && rng[i][j] !== undefined && f(rng[i][j]));
+function lookupVec(v) { const a = as2D(v); if (a.length === 1) return { vec: a[0], vertical: false }; return { vec: a.map((r) => r[0]), vertical: true }; }
+function xmatch(needle, vec, mode, search) {
+  const idxs = vec.map((_, i) => i); if (search === -1) idxs.reverse();
+  if (mode === 2) { const f = makeCriterion(needle); for (const i of idxs) if (f(vec[i])) return i; return -1; }
+  for (const i of idxs) if (cmp(vec[i], needle) === 0 && vec[i] !== null) return i;
+  if (mode === -1 || mode === 1) {
+    let best = -1;
+    for (const i of idxs) {
+      const v = vec[i]; if (v === null || isErr(v)) continue;
+      if (mode === -1 && cmp(v, needle) < 0 && (best < 0 || cmp(v, vec[best]) > 0)) best = i;
+      if (mode === 1 && cmp(v, needle) > 0 && (best < 0 || cmp(v, vec[best]) < 0)) best = i;
+    }
+    return best;
+  }
+  return -1;
+}
+
+const FUNCS = {
+  SUM: withNums((n) => n.reduce((a, b) => a + b, 0)),
+  AVERAGE: withNums((n) => (n.length ? n.reduce((a, b) => a + b, 0) / n.length : ERR("#DIV/0!", "No numbers to average"))),
+  MEDIAN: withNums((n) => { if (!n.length) return ERR("#NUM!"); const s = [...n].sort((a, b) => a - b); const m = Math.floor(s.length / 2); return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2; }),
+  MIN: withNums((n) => (n.length ? Math.min(...n) : 0)),
+  MAX: withNums((n) => (n.length ? Math.max(...n) : 0)),
+  PRODUCT: withNums((n) => n.reduce((a, b) => a * b, 1)),
+  COUNT: (args) => args.reduce((acc, a) => acc + flat(a).filter((v) => typeof v === "number" || (!isArr(a) && typeof parseLiteral(v) === "number" && v !== null)).length, 0),
+  COUNTA: (args) => args.reduce((acc, a) => acc + flat(a).filter((v) => v !== null && v !== "").length, 0),
+  COUNTBLANK: (args) => flat(args[0]).filter((v) => v === null || v === "").length,
+  SUMPRODUCT: (args) => {
+    if (!args.length) return ERR("#VALUE!"); const arrs = args.map(as2D); const R = arrs[0].length, C = arrs[0][0].length;
+    if (arrs.some((a) => a.length !== R || a[0].length !== C)) return ERR("#VALUE!", "Ranges must be the same size");
+    let s = 0; for (let i = 0; i < R; i++) for (let j = 0; j < C; j++) { let p = 1; for (const a of arrs) { const v = a[i][j]; if (isErr(v)) return v; p *= typeof v === "number" ? v : typeof v === "boolean" ? (v ? 1 : 0) : 0; } s += p; }
+    return s;
+  },
+  COUNTIF: (args) => { const rng = as2D(args[0]); const f = makeCriterion(isArr(args[1]) ? args[1][0][0] : args[1]); let n = 0; for (const row of rng) for (const v of row) if (f(v)) n++; return n; },
+  COUNTIFS: (args) => { const pairs = criteriaPairs(args, 0); if (!pairs.length) return ERR("#VALUE!"); const base = pairs[0][0]; let n = 0; for (let i = 0; i < base.length; i++) for (let j = 0; j < base[0].length; j++) if (matchesAll(pairs, i, j)) n++; return n; },
+  SUMIF: (args) => { const rng = as2D(args[0]); const f = makeCriterion(isArr(args[1]) ? args[1][0][0] : args[1]); const sr = args[2] !== undefined && args[2] !== null ? as2D(args[2]) : rng; let s = 0; for (let i = 0; i < rng.length; i++) for (let j = 0; j < rng[0].length; j++) if (f(rng[i][j])) { const v = sr[i] && sr[i][j]; if (isErr(v)) return v; if (typeof v === "number") s += v; } return s; },
+  SUMIFS: (args) => { const sr = as2D(args[0]); const pairs = criteriaPairs(args, 1); let s = 0; for (let i = 0; i < sr.length; i++) for (let j = 0; j < sr[0].length; j++) if (matchesAll(pairs, i, j)) { const v = sr[i][j]; if (isErr(v)) return v; if (typeof v === "number") s += v; } return s; },
+  AVERAGEIF: (args) => { const rng = as2D(args[0]); const f = makeCriterion(isArr(args[1]) ? args[1][0][0] : args[1]); const sr = args[2] != null ? as2D(args[2]) : rng; let s = 0, n = 0; for (let i = 0; i < rng.length; i++) for (let j = 0; j < rng[0].length; j++) if (f(rng[i][j])) { const v = sr[i] && sr[i][j]; if (typeof v === "number") { s += v; n++; } } return n ? s / n : ERR("#DIV/0!"); },
+  AVERAGEIFS: (args) => { const sr = as2D(args[0]); const pairs = criteriaPairs(args, 1); let s = 0, n = 0; for (let i = 0; i < sr.length; i++) for (let j = 0; j < sr[0].length; j++) if (matchesAll(pairs, i, j) && typeof sr[i][j] === "number") { s += sr[i][j]; n++; } return n ? s / n : ERR("#DIV/0!"); },
+  ROUND: (args) => broadcast(args[0], args[1] ?? 0, (x, d) => { const a = toNum(x), b = toNum(d); return isErr(a) ? a : isErr(b) ? b : roundTo(a, b); }),
+  ROUNDUP: (args) => broadcast(args[0], args[1] ?? 0, (x, d) => { const a = toNum(x), b = toNum(d); return isErr(a) ? a : isErr(b) ? b : roundTo(a, b, "up"); }),
+  ROUNDDOWN: (args) => broadcast(args[0], args[1] ?? 0, (x, d) => { const a = toNum(x), b = toNum(d); return isErr(a) ? a : isErr(b) ? b : roundTo(a, b, "down"); }),
+  ABS: scalar1((x) => { const n = toNum(x); return isErr(n) ? n : Math.abs(n); }),
+  INT: scalar1((x) => { const n = toNum(x); return isErr(n) ? n : Math.floor(n); }),
+  SQRT: scalar1((x) => { const n = toNum(x); return isErr(n) ? n : n < 0 ? ERR("#NUM!") : Math.sqrt(n); }),
+  MOD: (args) => broadcast(args[0], args[1], (a, b) => { const x = toNum(a), y = toNum(b); if (isErr(x)) return x; if (isErr(y)) return y; if (y === 0) return ERR("#DIV/0!"); return x - y * Math.floor(x / y); }),
+  POWER: (args) => broadcast(args[0], args[1], (a, b) => binScalar("^", a, b)),
+  XLOOKUP: (args) => {
+    const [needle, la, ra, nf, mm, sm] = args; if (la === undefined || ra === undefined) return ERR("#VALUE!", "XLOOKUP needs lookup and return ranges");
+    const { vec, vertical } = lookupVec(la); const R = as2D(ra);
+    const findOne = (nd) => {
+      const i = xmatch(nd, vec, mm == null ? 0 : toNum(mm), sm == null ? 1 : toNum(sm));
+      if (i < 0) return nf !== undefined && nf !== null ? nf : ERR("#N/A", "Value not found");
+      if (vertical) return R[i] ? (R[i].length === 1 ? R[i][0] : [R[i]]) : ERR("#REF!");
+      const col = R.map((row) => row[i]); return col.length === 1 ? col[0] : col.map((v) => [v]);
+    };
+    if (isArr(needle)) return needle.map((row) => row.map((nd) => { const r = findOne(nd); return isArr(r) ? r[0][0] : r; }));
+    return findOne(needle);
+  },
+  VLOOKUP: (args) => {
+    const [needle, tbl, ci, approx] = args; const T = as2D(tbl); const col = toNum(ci); if (isErr(col)) return col;
+    if (col < 1 || col > T[0].length) return ERR("#REF!", "Column index outside table");
+    const isApprox = approx === undefined || approx === null ? true : toBool(approx);
+    if (!isApprox) { for (const row of T) if (cmp(row[0], needle) === 0 && row[0] !== null) return row[col - 1]; return ERR("#N/A", "Value not found"); }
+    let best = -1; for (let i = 0; i < T.length; i++) { if (T[i][0] === null) continue; if (cmp(T[i][0], needle) <= 0) best = i; else break; }
+    return best < 0 ? ERR("#N/A") : T[best][col - 1];
+  },
+  INDEX: (args) => {
+    const T = as2D(args[0]); let r = args[1] == null ? 0 : toNum(args[1]); let c = args[2] == null ? 0 : toNum(args[2]);
+    if (isErr(r)) return r; if (isErr(c)) return c;
+    if (T.length === 1 && args[2] == null) { c = r; r = 1; }
+    if (r < 0 || c < 0 || r > T.length || c > T[0].length) return ERR("#REF!", "Index outside range");
+    if (r === 0 && c === 0) return T; if (r === 0) return T.map((row) => [row[c - 1]]); if (c === 0) return T[r - 1].length === 1 ? T[r - 1][0] : [T[r - 1]];
+    return T[r - 1][c - 1];
+  },
+  MATCH: (args) => {
+    const { vec } = lookupVec(args[1]); const type = args[2] == null ? 1 : toNum(args[2]); const nd = args[0];
+    if (type === 0) { const i = xmatch(nd, vec, /[*?]/.test(toStr(nd)) ? 2 : 0, 1); return i < 0 ? ERR("#N/A") : i + 1; }
+    let best = -1;
+    for (let i = 0; i < vec.length; i++) { if (vec[i] === null) continue; if (type > 0 ? cmp(vec[i], nd) <= 0 : cmp(vec[i], nd) >= 0) best = i; else break; }
+    return best < 0 ? ERR("#N/A") : best + 1;
+  },
+  FILTER: (args) => {
+    const T = as2D(args[0]); const inc = as2D(args[1]);
+    let keep;
+    if (inc.length === T.length && inc[0].length === 1) { keep = T.filter((_, i) => toBool(inc[i][0]) === true); }
+    else if (inc.length === 1 && inc[0].length === T[0].length) { const cols = inc[0].map((v, j) => (toBool(v) === true ? j : -1)).filter((j) => j >= 0); keep = cols.length ? T.map((row) => cols.map((j) => row[j])) : []; if (keep.length && !keep[0].length) keep = []; }
+    else return ERR("#VALUE!", "Include must match the array size");
+    if (!keep.length) return args[2] !== undefined && args[2] !== null ? args[2] : ERR("#N/A", "FILTER returned no rows");
+    return keep;
+  },
+  SORT: (args) => {
+    const T = as2D(args[0]).map((r) => [...r]); const idx = args[1] == null ? 1 : toNum(args[1]); const ord = args[2] == null ? 1 : toNum(args[2]); const byCol = args[3] == null ? false : toBool(args[3]) === true;
+    if (byCol) { const cols = T[0].map((_, j) => T.map((r) => r[j])); cols.sort((a, b) => cmp(a[idx - 1], b[idx - 1]) * (ord < 0 ? -1 : 1)); return T.map((_, i) => cols.map((c) => c[i])); }
+    if (idx < 1 || idx > T[0].length) return ERR("#VALUE!", "Sort index outside array");
+    return T.sort((a, b) => { const x = a[idx - 1], y = b[idx - 1]; if (x === null && y !== null) return 1; if (y === null && x !== null) return -1; return cmp(x, y) * (ord < 0 ? -1 : 1); });
+  },
+  UNIQUE: (args) => {
+    const T = as2D(args[0]); const byCol = args[1] != null && toBool(args[1]) === true; const once = args[2] != null && toBool(args[2]) === true;
+    const items = byCol ? T[0].map((_, j) => T.map((r) => r[j])) : T;
+    const key = (r) => r.map((v) => toStr(v).toLowerCase()).join("\u0001");
+    const counts = new Map(); for (const r of items) { const k = key(r); counts.set(k, (counts.get(k) || 0) + 1); }
+    const seen = new Set(); const out = [];
+    for (const r of items) { const k = key(r); if (r.every((v) => v === null || v === "")) continue; if (seen.has(k)) continue; seen.add(k); if (once && counts.get(k) > 1) continue; out.push(r); }
+    if (!out.length) return ERR("#N/A");
+    return byCol ? T.map((_, i) => out.map((c) => c[i])) : out;
+  },
+  AND: (args) => { const vals = args.flatMap(flat).filter((v) => v !== null); const e = firstErr(vals); if (e) return e; return vals.map(toBool).every((b) => b === true); },
+  OR: (args) => { const vals = args.flatMap(flat).filter((v) => v !== null); const e = firstErr(vals); if (e) return e; return vals.map(toBool).some((b) => b === true); },
+  XOR: (args) => { const vals = args.flatMap(flat).filter((v) => v !== null); return vals.map(toBool).filter((b) => b === true).length % 2 === 1; },
+  NOT: scalar1((x) => { const b = toBool(x); return isErr(b) ? b : !b; }),
+  CONCAT: (args) => { const vals = args.flatMap(flat); const e = firstErr(vals); return e || vals.map(toStr).join(""); },
+  CONCATENATE: (args) => { const vals = args.flatMap(flat); const e = firstErr(vals); return e || vals.map(toStr).join(""); },
+  TEXTJOIN: (args) => { const d = toStr(args[0]); const ign = toBool(args[1]) === true; const vals = args.slice(2).flatMap(flat); const e = firstErr(vals); if (e) return e; return vals.map(toStr).filter((s) => !ign || s !== "").join(d); },
+  TEXTSPLIT: (args) => {
+    const s = toStr(args[0]); const cd = args[1] == null ? "" : toStr(args[1]); const rd = args[2] == null ? "" : toStr(args[2]);
+    const rows = rd ? s.split(rd) : [s]; const out = rows.map((r) => (cd ? r.split(cd) : [r]).map((x) => parseLiteral(x.trim()) ?? ""));
+    const w = Math.max(...out.map((r) => r.length)); return out.map((r) => { while (r.length < w) r.push(ERR("#N/A")); return r; });
+  },
+  LEFT: (args) => broadcast(args[0], args[1] == null ? 1 : args[1], (s, n) => { const k = toNum(n); return isErr(k) ? k : toStr(s).slice(0, Math.max(0, k)); }),
+  RIGHT: (args) => broadcast(args[0], args[1] == null ? 1 : args[1], (s, n) => { const k = toNum(n); const t = toStr(s); return isErr(k) ? k : k <= 0 ? "" : t.slice(-k); }),
+  MID: (args) => { const t = toStr(args[0]); const st = toNum(args[1]); const n = toNum(args[2]); if (isErr(st)) return st; if (isErr(n)) return n; return t.substr(Math.max(0, st - 1), Math.max(0, n)); },
+  LEN: scalar1((x) => toStr(x).length),
+  TRIM: scalar1((x) => toStr(x).trim().replace(/\s+/g, " ")),
+  UPPER: scalar1((x) => toStr(x).toUpperCase()),
+  LOWER: scalar1((x) => toStr(x).toLowerCase()),
+  PROPER: scalar1((x) => toStr(x).toLowerCase().replace(/(^|[^a-z])([a-z])/g, (m, a, b) => a + b.toUpperCase())),
+  SUBSTITUTE: (args) => { const t = toStr(args[0]); const f = toStr(args[1]); const r = toStr(args[2]); return f ? t.split(f).join(r) : t; },
+  PMT: (args) => {
+    const rate = toNum(args[0]), nper = toNum(args[1]), pv = toNum(args[2]); const fv = args[3] == null ? 0 : toNum(args[3]); const type = args[4] == null ? 0 : toNum(args[4]);
+    const e = firstErr([rate, nper, pv, fv, type]); if (e) return e; if (nper === 0) return ERR("#NUM!");
+    if (rate === 0) return -(pv + fv) / nper;
+    const f = Math.pow(1 + rate, nper); return -(rate * (pv * f + fv)) / ((1 + rate * type) * (f - 1));
+  },
+  TODAY: () => serialFromDate(new Date()),
+  NOW: () => { const d = new Date(); return serialFromDate(d) + (d.getHours() * 3600 + d.getMinutes() * 60 + d.getSeconds()) / 86400; },
+  DATE: (args) => { const y = toNum(args[0]), m = toNum(args[1]), d = toNum(args[2]); const e = firstErr([y, m, d]); if (e) return e; return Math.floor((Date.UTC(y, m - 1, d) - EXCEL_EPOCH) / 86400000); },
+  ISBLANK: scalar1((x) => x === null || x === ""),
+  ISNUMBER: (args) => mapArr(args[0], (x) => typeof x === "number"),
+  ISTEXT: (args) => mapArr(args[0], (x) => typeof x === "string" && x !== ""),
+  ISERROR: (args) => mapArr(args[0], (x) => isErr(x)),
+  NA: () => ERR("#N/A"),
+  SEQUENCE: (args) => { const r = toNum(args[0]); const c = args[1] == null ? 1 : toNum(args[1]); const st = args[2] == null ? 1 : toNum(args[2]); const sp = args[3] == null ? 1 : toNum(args[3]); const e = firstErr([r, c, st, sp]); if (e) return e; if (r < 1 || c < 1 || r * c > 10000) return ERR("#VALUE!"); const out = []; let k = st; for (let i = 0; i < r; i++) { const row = []; for (let j = 0; j < c; j++) { row.push(k); k += sp; } out.push(row); } return out; },
+  SPARKLINE: (args) => { const vals = flat(args[0]).map((v) => (typeof v === "number" ? v : null)).filter((v) => v !== null); const kind = args[1] == null ? "line" : toStr(args[1]).toLowerCase(); return { spark: vals, kind: kind === "bar" || kind === "column" ? "bar" : "line" }; },
+};
+const LAZY = new Set(["IF", "IFS", "IFERROR", "IFNA"]);
+const FUNC_DOCS = {
+  SUM: "SUM(number1, [number2], …)", AVERAGE: "AVERAGE(number1, [number2], …)", MEDIAN: "MEDIAN(number1, …)", MIN: "MIN(number1, …)", MAX: "MAX(number1, …)",
+  COUNT: "COUNT(value1, …) — counts numbers", COUNTA: "COUNTA(value1, …) — counts non-empty", COUNTIF: "COUNTIF(range, criteria)", COUNTIFS: "COUNTIFS(range1, criteria1, …)",
+  SUMIF: "SUMIF(range, criteria, [sum_range])", SUMIFS: "SUMIFS(sum_range, range1, criteria1, …)", AVERAGEIF: "AVERAGEIF(range, criteria, [avg_range])", AVERAGEIFS: "AVERAGEIFS(avg_range, range1, criteria1, …)",
+  ROUND: "ROUND(number, digits)", ROUNDUP: "ROUNDUP(number, digits)", ROUNDDOWN: "ROUNDDOWN(number, digits)", ABS: "ABS(number)", INT: "INT(number)", MOD: "MOD(number, divisor)", POWER: "POWER(number, power)", SQRT: "SQRT(number)",
+  XLOOKUP: "XLOOKUP(lookup, lookup_array, return_array, [if_not_found], [match_mode], [search_mode])", VLOOKUP: "VLOOKUP(lookup, table, col_index, [approximate])",
+  INDEX: "INDEX(array, row, [col])", MATCH: "MATCH(lookup, array, [match_type])", FILTER: "FILTER(array, include, [if_empty]) — spills", SORT: "SORT(array, [sort_index], [order], [by_col]) — spills", UNIQUE: "UNIQUE(array, [by_col], [exactly_once]) — spills",
+  IF: "IF(test, value_if_true, [value_if_false])", IFS: "IFS(test1, value1, [test2, value2], …)", IFERROR: "IFERROR(value, value_if_error)", IFNA: "IFNA(value, value_if_na)",
+  AND: "AND(logical1, …)", OR: "OR(logical1, …)", NOT: "NOT(logical)", XOR: "XOR(logical1, …)", CONCAT: "CONCAT(text1, …)", CONCATENATE: "CONCATENATE(text1, …)", TEXTJOIN: "TEXTJOIN(delimiter, ignore_empty, text1, …)",
+  TEXTSPLIT: "TEXTSPLIT(text, col_delimiter, [row_delimiter]) — spills", LEFT: "LEFT(text, [chars])", RIGHT: "RIGHT(text, [chars])", MID: "MID(text, start, chars)", LEN: "LEN(text)", TRIM: "TRIM(text)",
+  UPPER: "UPPER(text)", LOWER: "LOWER(text)", PROPER: "PROPER(text)", SUBSTITUTE: "SUBSTITUTE(text, old, new)", PMT: "PMT(rate, nper, pv, [fv], [type])", TODAY: "TODAY()", NOW: "NOW()", DATE: "DATE(year, month, day)",
+  ISBLANK: "ISBLANK(value)", ISNUMBER: "ISNUMBER(value)", ISTEXT: "ISTEXT(value)", ISERROR: "ISERROR(value)", NA: "NA()", SEQUENCE: "SEQUENCE(rows, [cols], [start], [step]) — spills",
+  SPARKLINE: "SPARKLINE(range, [\"line\"|\"bar\"]) — in-cell mini chart", PRODUCT: "PRODUCT(number1, …)", SUMPRODUCT: "SUMPRODUCT(array1, [array2], …)", COUNTBLANK: "COUNTBLANK(range)",
+};
+const FUNC_NAMES = Object.keys(FUNC_DOCS).sort();
+
+/* ---------- engine ---------- */
+const keyOf = (sid, r, c) => sid + "!" + r + "," + c;
+const SPILL_RE = /\b(UNIQUE|SORT|FILTER|TEXTSPLIT|SEQUENCE)\s*\(/i;
+
+function createEngine(wb, overrides) {
+  const byId = new Map(); const byName = new Map();
+  for (const sh of wb.sheets) { byId.set(sh.id, sh); byName.set(sh.name.toLowerCase(), sh); }
+  const names = wb.names || {};
+  const memo = new Map(); const stack = new Set(); const spill = new Map(); const anchors = new Map();
+  const ensured = new Set(); const candidates = new Map();
+  const cycles = new Set();
+
+  const rawOf = (sh, r, c) => {
+    if (overrides) { const k = keyOf(sh.id, r, c); if (overrides.has(k)) return overrides.get(k); }
+    const cell = sh.cells[A(r, c)]; return cell ? cell.v : undefined;
+  };
+  const sheetFor = (name, ctxSid) => (name ? byName.get(name.toLowerCase()) : byId.get(ctxSid));
+
+  function getCandidates(sh) {
+    let list = candidates.get(sh.id);
+    if (!list) {
+      list = [];
+      for (const [addr, cell] of Object.entries(sh.cells)) {
+        if (isFormula(cell.v)) { const body = cell.v.slice(1); const ast = parseCached(body); if (SPILL_RE.test(body) || ast.type === "range" || (ast.type === "call" && ["XLOOKUP", "INDEX"].includes(ast.name))) { const p = parseA1(addr); list.push(p); } }
+      }
+      candidates.set(sh.id, list);
+    }
+    return list;
+  }
+  function ensureSpills(sh) {
+    if (ensured.has(sh.id)) return; ensured.add(sh.id);
+    for (const p of getCandidates(sh)) { const k = keyOf(sh.id, p.r, p.c); if (!stack.has(k) && !memo.has(k)) evalCell(sh, p.r, p.c); }
+  }
+  function getValue(sh, r, c) {
+    const raw = rawOf(sh, r, c);
+    if (raw === undefined || raw === null || raw === "") {
+      const k = keyOf(sh.id, r, c);
+      if (spill.has(k)) return spill.get(k).v;
+      ensureSpills(sh);
+      if (spill.has(k)) return spill.get(k).v;
+      return null;
+    }
+    const v = evalCell(sh, r, c);
+    if (isArr(v)) return v[0][0];
+    return v;
+  }
+  function evalCell(sh, r, c) {
+    const k = keyOf(sh.id, r, c);
+    if (memo.has(k)) return memo.get(k);
+    const raw = rawOf(sh, r, c);
+    if (!isFormula(raw)) { const v = parseLiteral(raw); memo.set(k, v); return v; }
+    if (stack.has(k)) { cycles.add(k); return ERR("#CIRCULAR!", "Circular reference"); }
+    stack.add(k);
+    let v;
+    try {
+      const ast = parseCached(raw.slice(1));
+      if (ast.type === "perr") v = ast.err;
+      else v = evalNode(ast, { sid: sh.id });
+    } catch (e) { v = isErr(e) ? e : ERR("#VALUE!", String(e && e.message || e)); }
+    stack.delete(k);
+    if (cycles.has(k) && !isErr(v)) v = ERR("#CIRCULAR!", "Circular reference");
+    if (isArr(v)) {
+      if (v.length === 1 && v[0].length === 1) v = v[0][0];
+      else if (!v.length || !v[0].length) v = ERR("#N/A");
+      else {
+        let blocked = false;
+        for (let i = 0; i < v.length && !blocked; i++) for (let j = 0; j < v[0].length; j++) {
+          if (i === 0 && j === 0) continue; const tr = r + i, tc = c + j;
+          const tRaw = rawOf(sh, tr, tc); const tk = keyOf(sh.id, tr, tc);
+          if ((tRaw !== undefined && tRaw !== null && tRaw !== "") || (spill.has(tk) && spill.get(tk).anchor !== k)) { blocked = true; break; }
+        }
+        if (blocked) v = ERR("#SPILL!", "Spill range isn't blank");
+        else {
+          for (let i = 0; i < v.length; i++) for (let j = 0; j < v[0].length; j++) {
+            if (i === 0 && j === 0) continue; const val = v[i][j];
+            spill.set(keyOf(sh.id, r + i, c + j), { v: val === null ? "" : val, anchor: k });
+          }
+          anchors.set(k, { rows: v.length, cols: v[0].length });
+        }
+      }
+    }
+    memo.set(k, v);
+    return v;
+  }
+  function rangeValues(sh, r1, c1, r2, c2) {
+    const out = [];
+    for (let r = r1; r <= r2; r++) { const row = []; for (let c = c1; c <= c2; c++) { const v = getValue(sh, r, c); row.push(isSpark(v) ? null : v); } out.push(row); }
+    return out;
+  }
+  function resolveName(name, ctx) {
+    const key = Object.keys(names).find((n) => n.toLowerCase() === name.toLowerCase());
+    if (!key) return ERR("#NAME?", "Unknown name " + name);
+    const def = names[key]; const sh = byId.get(def.sheet); if (!sh) return ERR("#REF!");
+    const g = parseRangeA1(def.ref); if (!g) return ERR("#REF!");
+    if (g.r1 === g.r2 && g.c1 === g.c2) return getValue(sh, g.r1, g.c1);
+    return rangeValues(sh, g.r1, g.c1, g.r2, g.c2);
+  }
+  function evalNode(node, ctx) {
+    switch (node.type) {
+      case "num": return node.v; case "str": return node.v; case "bool": return node.v; case "err": return ERR(node.v);
+      case "empty": return null;
+      case "ref": { const sh = sheetFor(node.sheet, ctx.sid); if (!sh) return ERR("#REF!", "Sheet not found"); return getValue(sh, node.r, node.c); }
+      case "range": { const sh = sheetFor(node.sheet, ctx.sid); if (!sh) return ERR("#REF!", "Sheet not found"); if ((node.r2 - node.r1 + 1) * (node.c2 - node.c1 + 1) > 200000) return ERR("#VALUE!", "Range too large"); return rangeValues(sh, node.r1, node.c1, node.r2, node.c2); }
+      case "name": return resolveName(node.name, ctx);
+      case "un": { const a = evalNode(node.a, ctx); return mapArr(a, (x) => { const n = toNum(x); return isErr(n) ? n : node.op === "-" ? -n : n; }); }
+      case "pct": { const a = evalNode(node.a, ctx); return mapArr(a, (x) => { const n = toNum(x); return isErr(n) ? n : n / 100; }); }
+      case "bin": { const l = evalNode(node.l, ctx); const r = evalNode(node.r, ctx); return broadcast(l, r, (a, b) => binScalar(node.op, a, b)); }
+      case "call": return callFn(node, ctx);
+      default: return ERR("#VALUE!");
+    }
+  }
+  function callFn(node, ctx) {
+    const name = node.name;
+    if (LAZY.has(name)) {
+      const a = node.args;
+      if (name === "IF") {
+        if (a.length < 2) return ERR("#VALUE!", "IF needs at least 2 arguments");
+        const t = evalNode(a[0], ctx);
+        if (isArr(t)) { const tv = evalNode(a[1], ctx); const fv = a[2] ? evalNode(a[2], ctx) : false; return broadcast(broadcast(t, tv, (x, y) => [x, y]), fv, (xy, f) => { const b = toBool(xy[0]); return isErr(b) ? b : b ? xy[1] : f; }); }
+        const b = toBool(t); if (isErr(b)) return b;
+        return b ? evalNode(a[1], ctx) : a[2] ? evalNode(a[2], ctx) ?? 0 : false;
+      }
+      if (name === "IFS") {
+        for (let i = 0; i + 1 < a.length; i += 2) { const b = toBool(evalNode(a[i], ctx)); if (isErr(b)) return b; if (b) return evalNode(a[i + 1], ctx); }
+        return ERR("#N/A", "No IFS condition was true");
+      }
+      if (name === "IFERROR" || name === "IFNA") {
+        const v = evalNode(a[0], ctx);
+        const bad = (x) => isErr(x) && (name === "IFERROR" || x.err === "#N/A");
+        if (isArr(v)) { if (!v.flat().some(bad)) return v; const alt = a[1] ? evalNode(a[1], ctx) : ""; return v.map((row) => row.map((x) => (bad(x) ? (isArr(alt) ? alt[0][0] : alt) : x))); }
+        return bad(v) ? (a[1] ? evalNode(a[1], ctx) : "") : v;
+      }
+    }
+    const fn = FUNCS[name];
+    if (!fn) return ERR("#NAME?", "Unknown function " + name);
+    const args = node.args.map((n) => evalNode(n, ctx));
+    const passErrs = ["COUNT", "COUNTA", "COUNTBLANK", "ISERROR", "ISNUMBER", "ISTEXT", "ISBLANK", "COUNTIF", "COUNTIFS", "XLOOKUP", "VLOOKUP", "INDEX", "MATCH", "FILTER", "SORT", "UNIQUE", "SUMIF", "SUMIFS", "AVERAGEIF", "AVERAGEIFS", "SPARKLINE"];
+    if (!passErrs.includes(name)) { for (const v of args) if (isErr(v)) return v; }
+    const res = fn(args, ctx);
+    return res === undefined ? null : res;
+  }
+
+  /* public */
+  const sheetValue = (sid, r, c) => { const sh = byId.get(sid); if (!sh) return null; return getValue(sh, r, c); };
+  const cellResult = (sid, r, c) => { const sh = byId.get(sid); if (!sh) return null; const raw = rawOf(sh, r, c); if (raw === undefined || raw === null || raw === "") return getValue(sh, r, c); return evalCell(sh, r, c); };
+  const computeSheet = (sid) => {
+    const sh = byId.get(sid); const values = new Map(); if (!sh) return { values, spill: new Map(), anchors: new Map() };
+    for (const addr of Object.keys(sh.cells)) { const p = parseA1(addr); if (!p) continue; const v = evalCell(sh, p.r, p.c); values.set(addr, isArr(v) ? v[0][0] : v); }
+    ensureSpills(sh);
+    const sp = new Map(); const prefix = sid + "!";
+    for (const [k, o] of spill) if (k.startsWith(prefix)) { const [r, c] = k.slice(prefix.length).split(",").map(Number); sp.set(A(r, c), o.v); values.set(A(r, c), o.v); }
+    const an = new Map(); for (const [k, o] of anchors) if (k.startsWith(prefix)) { const [r, c] = k.slice(prefix.length).split(",").map(Number); an.set(A(r, c), o); }
+    return { values, spill: sp, anchors: an };
+  };
+  const evalExpr = (node, sid) => { try { return evalNode(node, { sid }); } catch (e) { return isErr(e) ? e : ERR("#VALUE!"); } };
+  const evalFormulaText = (text, sid) => { const body = text[0] === "=" ? text.slice(1) : text; const ast = parseCached(body); if (ast.type === "perr") return ast.err; const v = evalExpr(ast, sid); return v; };
+  return { sheetValue, cellResult, computeSheet, evalExpr, evalFormulaText, cycles, sheetFor };
+}
+
+/* ---------- dependency graph ---------- */
+function collectRefs(ast, out) {
+  if (!ast) return out;
+  switch (ast.type) {
+    case "ref": out.push({ sheet: ast.sheet, r1: ast.r, c1: ast.c, r2: ast.r, c2: ast.c }); break;
+    case "range": out.push({ sheet: ast.sheet, r1: ast.r1, c1: ast.c1, r2: ast.r2, c2: ast.c2 }); break;
+    case "name": out.push({ name: ast.name }); break;
+    case "bin": collectRefs(ast.l, out); collectRefs(ast.r, out); break;
+    case "un": case "pct": collectRefs(ast.a, out); break;
+    case "call": ast.args.forEach((a) => collectRefs(a, out)); break;
+    default: break;
+  }
+  return out;
+}
+/* Returns list of resolved refs {sid, r1,c1,r2,c2, viaName} for a formula */
+function resolvedRefs(wb, sid, raw) {
+  if (!isFormula(raw)) return [];
+  const ast = parseCached(raw.slice(1)); if (ast.type === "perr") return [];
+  const byName = new Map(wb.sheets.map((s) => [s.name.toLowerCase(), s.id]));
+  const out = [];
+  for (const ref of collectRefs(ast, [])) {
+    if (ref.name) {
+      const key = Object.keys(wb.names || {}).find((n) => n.toLowerCase() === ref.name.toLowerCase());
+      if (key) { const d = wb.names[key]; const g = parseRangeA1(d.ref); if (g) out.push({ sid: d.sheet, ...g, viaName: key }); }
+    } else {
+      const s = ref.sheet ? byName.get(ref.sheet.toLowerCase()) : sid;
+      if (s) out.push({ sid: s, r1: ref.r1, c1: ref.c1, r2: ref.r2, c2: ref.c2 });
+    }
+  }
+  return out;
+}
+function buildDependencyGraph(wb) {
+  const nodes = new Map();
+  for (const sh of wb.sheets) for (const [addr, cell] of Object.entries(sh.cells)) {
+    if (!isFormula(cell.v)) continue; const p = parseA1(addr);
+    nodes.set(keyOf(sh.id, p.r, p.c), { sid: sh.id, r: p.r, c: p.c, refs: resolvedRefs(wb, sh.id, cell.v) });
+  }
+  return nodes;
+}
+/* DFS three-colour cycle detection over formula cells */
+function findCycles(wb, graph) {
+  const g = graph || buildDependencyGraph(wb);
+  const color = new Map(); const inCycle = new Set();
+  const edges = (k) => {
+    const n = g.get(k); if (!n) return [];
+    const out = [];
+    for (const rf of n.refs) {
+      if ((rf.r2 - rf.r1 + 1) * (rf.c2 - rf.c1 + 1) > 5000) continue;
+      for (let r = rf.r1; r <= rf.r2; r++) for (let c = rf.c1; c <= rf.c2; c++) { const k2 = keyOf(rf.sid, r, c); if (g.has(k2)) out.push(k2); }
+    }
+    return out;
+  };
+  for (const start of g.keys()) {
+    if (color.get(start)) continue;
+    const st = [[start, edges(start), 0]]; const path = [start]; color.set(start, 1);
+    while (st.length) {
+      const top = st[st.length - 1];
+      if (top[2] >= top[1].length) { color.set(top[0], 2); st.pop(); path.pop(); continue; }
+      const nx = top[1][top[2]++];
+      const col = color.get(nx);
+      if (col === 1) { const i = path.indexOf(nx); for (let j = i; j < path.length; j++) inCycle.add(path[j]); }
+      else if (!col) { color.set(nx, 1); path.push(nx); st.push([nx, edges(nx), 0]); }
+    }
+  }
+  return inCycle;
+}
+const refContains = (rf, sid, r, c) => rf.sid === sid && r >= rf.r1 && r <= rf.r2 && c >= rf.c1 && c <= rf.c2;
+
+/* ---------- display formatting ---------- */
+const INR0 = new Intl.NumberFormat("en-IN", { maximumFractionDigits: 0 });
+const INR2 = new Intl.NumberFormat("en-IN", { maximumFractionDigits: 2 });
+const USD0 = new Intl.NumberFormat("en-US", { maximumFractionDigits: 0 });
+const USD2 = new Intl.NumberFormat("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const fmtDate = (serial) => { const d = dateFromSerial(serial); return String(d.getUTCDate()).padStart(2, "0") + "-" + MONTHS[d.getUTCMonth()] + "-" + d.getUTCFullYear(); };
+const fmtLakh = (n) => { const a = Math.abs(n); const s = n < 0 ? "-" : ""; if (a >= 1e7) return s + "₹" + (a / 1e7).toFixed(2) + " Cr"; if (a >= 1e5) return s + "₹" + (a / 1e5).toFixed(2) + " L"; return s + "₹" + INR0.format(a); };
+function formatValue(v, fmt, dec) {
+  if (v === null || v === undefined) return "";
+  if (isErr(v)) return v.err;
+  if (isSpark(v)) return "";
+  if (typeof v === "boolean") return v ? "TRUE" : "FALSE";
+  if (typeof v === "number") {
+    const d = dec;
+    switch (fmt) {
+      case "inr": return (v < 0 ? "-₹" : "₹") + (d != null ? new Intl.NumberFormat("en-IN", { minimumFractionDigits: d, maximumFractionDigits: d }).format(Math.abs(v)) : Math.abs(v) >= 100 ? INR0.format(Math.abs(v)) : INR2.format(Math.abs(v)));
+      case "lakh": return fmtLakh(v);
+      case "usd": return (v < 0 ? "-$" : "$") + (d != null ? new Intl.NumberFormat("en-US", { minimumFractionDigits: d, maximumFractionDigits: d }).format(Math.abs(v)) : Math.abs(v) >= 1000 ? USD0.format(Math.abs(v)) : USD2.format(Math.abs(v)));
+      case "pct": { const p = v * 100; const dd = d != null ? d : Math.abs(p - Math.round(p)) < 1e-9 ? 0 : 1; return p.toFixed(dd) + "%"; }
+      case "num": return new Intl.NumberFormat("en-IN", { minimumFractionDigits: d ?? 0, maximumFractionDigits: d ?? 2 }).format(v);
+      case "date": return fmtDate(v);
+      default: {
+        if (d != null) return v.toFixed(d);
+        if (Number.isInteger(v)) return Math.abs(v) >= 1e15 ? v.toExponential(4) : String(v);
+        const r = +v.toPrecision(10); return Math.abs(r) < 1e-6 && r !== 0 ? r.toExponential(3) : String(r);
+      }
+    }
+  }
+  return String(v);
+}
+const plainNumber = (v) => (typeof v === "number" ? String(+v.toPrecision(12)) : toStr(v));
+
+/* ---------- goal seek (secant with bracketing bisection fallback) ---------- */
+function goalSeek(wb, targetSid, targetAddr, target, inputSid, inputAddr) {
+  const tp = parseA1(targetAddr), ip = parseA1(inputAddr);
+  const key = keyOf(inputSid, ip.r, ip.c);
+  let iterations = 0;
+  const f = (x) => {
+    iterations++;
+    const eng = createEngine(wb, new Map([[key, x]]));
+    const v = eng.sheetValue(targetSid, tp.r, tp.c);
+    return typeof v === "number" ? v - target : NaN;
+  };
+  const sh = wb.sheets.find((s) => s.id === inputSid);
+  const start = parseLiteral(sh.cells[inputAddr] ? sh.cells[inputAddr].v : 0);
+  let x0 = typeof start === "number" ? start : 0;
+  let f0 = f(x0);
+  if (Number.isNaN(f0)) return { ok: false, message: "The target cell does not return a number." };
+  const tol = Math.max(1e-7, Math.abs(target) * 1e-9);
+  if (Math.abs(f0) <= tol) return { ok: true, x: x0, iterations, achieved: target + f0 };
+  let x1 = x0 === 0 ? 1 : x0 * 1.05; let f1 = f(x1);
+  for (let i = 0; i < 60 && Number.isFinite(f1); i++) {
+    if (Math.abs(f1) <= tol) return { ok: true, x: x1, iterations, achieved: target + f1 };
+    if (f1 === f0) break;
+    const x2 = x1 - f1 * (x1 - x0) / (f1 - f0);
+    if (!Number.isFinite(x2)) break;
+    x0 = x1; f0 = f1; x1 = x2; f1 = f(x1);
+  }
+  // bracketing fallback
+  let a = typeof start === "number" ? start : 0; let fa = f(a); let step = Math.max(1, Math.abs(a) * 0.1); let b = a, fb = fa; let found = false;
+  for (let k = 0; k < 60 && !found; k++) {
+    for (const cand of [a + step, a - step]) { const fc = f(cand); if (Number.isFinite(fc) && Number.isFinite(fa) && Math.sign(fc) !== Math.sign(fa)) { b = cand; fb = fc; found = true; break; } }
+    step *= 2;
+  }
+  if (!found) return { ok: false, message: "Could not find a value of the input that reaches the target. Check that the target depends on the input cell.", iterations };
+  let lo = Math.min(a, b), hi = Math.max(a, b); let flo = lo === a ? fa : fb;
+  for (let k = 0; k < 200; k++) {
+    const mid = (lo + hi) / 2; const fm = f(mid);
+    if (Math.abs(fm) <= tol || (hi - lo) / 2 < 1e-12) return { ok: true, x: mid, iterations, achieved: target + fm };
+    if (Math.sign(fm) === Math.sign(flo)) { lo = mid; flo = fm; } else hi = mid;
+  }
+  const mid = (lo + hi) / 2; return { ok: true, x: mid, iterations, achieved: target + f(mid) };
+}
+
+/* ---------- workbook helpers ---------- */
+const uid = () => Math.random().toString(36).slice(2, 9);
+function usedRange(sheet) {
+  let r2 = -1, c2 = -1;
+  for (const addr of Object.keys(sheet.cells)) { const c = sheet.cells[addr]; if (c.v === undefined || c.v === null || c.v === "") continue; const p = parseA1(addr); if (p.r > r2) r2 = p.r; if (p.c > c2) c2 = p.c; }
+  return r2 < 0 ? null : { r1: 0, c1: 0, r2, c2 };
+}
+function parseTSV(text) {
+  const delim = text.indexOf("\t") >= 0 ? "\t" : ",";
+  return parseDelimited(text, delim);
+}
+function parseDelimited(text, delim) {
+  const rows = []; let row = []; let cur = ""; let q = false; let i = 0;
+  const s = text.replace(/\r\n?/g, "\n");
+  while (i < s.length) {
+    const ch = s[i];
+    if (q) { if (ch === '"') { if (s[i + 1] === '"') { cur += '"'; i += 2; continue; } q = false; i++; continue; } cur += ch; i++; continue; }
+    if (ch === '"' && cur === "") { q = true; i++; continue; }
+    if (ch === delim) { row.push(cur); cur = ""; i++; continue; }
+    if (ch === "\n") { row.push(cur); rows.push(row); row = []; cur = ""; i++; continue; }
+    cur += ch; i++;
+  }
+  if (cur !== "" || row.length) { row.push(cur); rows.push(row); }
+  return rows;
+}
+const csvCell = (s, delim) => { const t = String(s ?? ""); return t.includes(delim) || t.includes('"') || t.includes("\n") ? '"' + t.replace(/"/g, '""') + '"' : t; };
+/* =====================================================================
+ * Section 2: starter workbook, blank workbook, persistence helpers
+ * ===================================================================== */
+const PT = "'Portfolio Tracker'!";
+function setCell(cells, addr, v, s) { cells[addr] = s ? { v, s } : { v }; }
+function makeStarterWorkbook() {
+  const p = {}; const ms = {};
+  const head = ["Property ID", "Property", "City", "Rooms", "Occupancy %", "ARR (₹)", "Room Nights", "RevPAR (₹)", "OTA Share %", "Gross Revenue (₹)", "Net Revenue (₹)", "Status", "Contract Signed", "Occ Trend (6 mo)", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov"];
+  head.forEach((h, c) => setCell(p, A(0, c), h, { b: 1, bg: "head" }));
+  const rows = [
+    ["HM-MUM-01", "Juhu Shoreline Hotel", "Mumbai", 84, 0.82, 9400, 0.46, "Active", true, [0.71, 0.74, 0.69, 0.77, 0.8, 0.82]],
+    ["HM-MUM-02", "Andheri Business Suites", "Mumbai", 120, 0.76, 6900, 0.52, "Active", true, [0.68, 0.7, 0.66, 0.72, 0.75, 0.76]],
+    ["HM-LON-01", "Lonavala Hills Retreat", "Lonavala", 46, 0.64, 7800, 0.61, "Active", true, [0.81, 0.86, 0.79, 0.58, 0.6, 0.64]],
+    ["HM-LON-02", "Khandala Valley Resort", "Lonavala", 38, 0.58, 6500, 0.66, "Review", false, [0.74, 0.8, 0.72, 0.52, 0.55, 0.58]],
+    ["HM-GOA-01", "Candolim Sands Resort", "Goa", 52, 0.71, 8800, 0.58, "Active", true, [0.48, 0.42, 0.45, 0.51, 0.63, 0.71]],
+    ["HM-GOA-02", "Palolem Cove Villas", "Goa", 24, 0.67, 9900, 0.63, "Active", false, [0.39, 0.35, 0.37, 0.44, 0.58, 0.67]],
+    ["HM-JAI-01", "Pink City Haveli", "Jaipur", 40, 0.69, 6100, 0.55, "Active", true, [0.52, 0.49, 0.5, 0.57, 0.64, 0.69]],
+    ["HM-JAI-02", "Amer View Inn", "Jaipur", 32, 0.61, 5400, 0.7, "Paused", false, [0.5, 0.46, 0.47, 0.51, 0.56, 0.61]],
+    ["HM-UDA-01", "Lake Pichola Heritage Palace", "Udaipur", 28, 0.73, 28000, 0.34, "Active", true, [0.55, 0.51, 0.53, 0.6, 0.68, 0.73]],
+    ["HM-UDA-02", "Fateh Sagar Courtyard", "Udaipur", 36, 0.66, 7200, 0.59, "Review", true, [0.5, 0.47, 0.49, 0.55, 0.61, 0.66]],
+  ];
+  rows.forEach((row, i) => {
+    const r = i + 1; const n = r + 1;
+    setCell(p, A(r, 0), row[0]); setCell(p, A(r, 1), row[1]); setCell(p, A(r, 2), row[2]);
+    setCell(p, A(r, 3), String(row[3]));
+    setCell(p, A(r, 4), String(row[4]), { fmt: "pct" });
+    setCell(p, A(r, 5), String(row[5]), { fmt: "inr" });
+    setCell(p, A(r, 6), `=ROUND(D${n}*E${n}*DaysInMonth,0)`, { fmt: "num" });
+    setCell(p, A(r, 7), `=F${n}*E${n}`, { fmt: "inr" });
+    setCell(p, A(r, 8), String(row[6]), { fmt: "pct" });
+    setCell(p, A(r, 9), `=G${n}*F${n}`, { fmt: "inr" });
+    setCell(p, A(r, 10), `=J${n}-J${n}*I${n}*OTACommission`, { fmt: "inr" });
+    setCell(p, A(r, 11), row[7], { type: "status" });
+    setCell(p, A(r, 12), row[8] ? "TRUE" : "FALSE", { type: "checkbox", al: "center" });
+    setCell(p, A(r, 13), `=SPARKLINE(O${n}:T${n})`);
+    row[9].forEach((v, j) => setCell(p, A(r, 14 + j), String(v), { fmt: "pct" }));
+  });
+  // Deliberate audit catches in the sample: a typed-over total and an inconsistent formula.
+  setCell(p, "J8", "5050800", { fmt: "inr" });
+  setCell(p, "K6", "=J6-J6*I6*0.18", { fmt: "inr" });
+  const T = { b: 1, bg: "total" };
+  setCell(p, "B12", "Portfolio Total", T);
+  setCell(p, "D12", "=SUM(D2:D11)", T);
+  setCell(p, "E12", "=G12/(D12*DaysInMonth)", { ...T, fmt: "pct" });
+  setCell(p, "F12", "=J12/G12", { ...T, fmt: "inr" });
+  setCell(p, "G12", "=SUM(G2:G11)", { ...T, fmt: "num" });
+  setCell(p, "H12", "=F12*E12", { ...T, fmt: "inr" });
+  setCell(p, "I12", "=SUMPRODUCT(I2:I11,J2:J11)/J12", { ...T, fmt: "pct" });
+  setCell(p, "J12", "=SUM(J2:J11)", { ...T, fmt: "inr" });
+  setCell(p, "K12", "=SUM(K2:K11)", { ...T, fmt: "inr" });
+  setCell(p, "L12", '=COUNTIF(L2:L11,"Active")&" active"', T);
+  setCell(p, "M12", '=COUNTIF(M2:M11,TRUE)&" / "&COUNTA(M2:M11)', { ...T, al: "center" });
+  setCell(p, "N12", "=SPARKLINE(K2:K11,\"bar\")", T);
+  setCell(p, "A14", "Sample data for illustration. RevPAR = ARR × Occupancy %. Net Revenue = Gross − (Gross × OTA Share × OTACommission).", { i: 1, c: "muted" });
+
+  const B = { b: 1 }; const H = { b: 1, bg: "head" };
+  setCell(ms, "A1", "Management Summary", { b: 1, size: "lg" });
+  ms.C1 = { v: "=TODAY()", s: { fmt: "date", c: "muted", al: "right" } };
+  setCell(ms, "A3", "Assumptions", H); setCell(ms, "B3", "Value", H);
+  setCell(ms, "A4", "OTA Commission %"); setCell(ms, "B4", "0.18", { fmt: "pct" });
+  setCell(ms, "A5", "Target Occupancy %"); setCell(ms, "B5", "0.75", { fmt: "pct" });
+  setCell(ms, "A6", "Days in Month"); setCell(ms, "B6", "30");
+  setCell(ms, "A8", "Portfolio KPIs", H); setCell(ms, "B8", "This Month", H);
+  setCell(ms, "A9", "Total Gross Revenue"); setCell(ms, "B9", `=SUM(${PT}J2:J11)`, { fmt: "inr", b: 1 });
+  setCell(ms, "A10", "Total Net Revenue"); setCell(ms, "B10", `=SUM(${PT}K2:K11)`, { fmt: "inr", b: 1 });
+  setCell(ms, "A11", "Avg Occupancy (room-weighted)"); setCell(ms, "B11", `=SUM(${PT}G2:G11)/(SUM(${PT}D2:D11)*DaysInMonth)`, { fmt: "pct" });
+  setCell(ms, "A12", "Avg ARR"); setCell(ms, "B12", `=B9/SUM(${PT}G2:G11)`, { fmt: "inr" });
+  setCell(ms, "A13", "Portfolio RevPAR"); setCell(ms, "B13", "=B12*B11", { fmt: "inr" });
+  setCell(ms, "A14", "Top Property (Net Revenue)"); setCell(ms, "B14", `=XLOOKUP(MAX(${PT}K2:K11),${PT}K2:K11,${PT}B2:B11)`, B);
+  setCell(ms, "A15", "Active Properties"); setCell(ms, "B15", `=COUNTIFS(${PT}L2:L11,"Active")`);
+  setCell(ms, "A16", "Gross Revenue at Target Occ"); setCell(ms, "B16", `=SUMPRODUCT(${PT}D2:D11,${PT}F2:F11)*TargetOcc*DaysInMonth`, { fmt: "inr", b: 1 });
+  setCell(ms, "A17", "Upside vs Actual"); setCell(ms, "B17", "=B16-B9", { fmt: "inr" });
+  setCell(ms, "A18", "Upside %"); setCell(ms, "B18", "=IFERROR(B17/B9,0)", { fmt: "pct" });
+  ["City", "Net Revenue (₹)", "Properties", "Rooms", "Avg Occ", "Share of Net"].forEach((h, c) => setCell(ms, A(19, c), h, H));
+  setCell(ms, "A21", `=UNIQUE(${PT}C2:C11)`);
+  for (let r = 21; r <= 25; r++) {
+    setCell(ms, "B" + r, `=SUMIFS(${PT}$K$2:$K$11,${PT}$C$2:$C$11,A${r})`, { fmt: "inr" });
+    setCell(ms, "C" + r, `=COUNTIF(${PT}$C$2:$C$11,A${r})`, { al: "center" });
+    setCell(ms, "D" + r, `=SUMIFS(${PT}$D$2:$D$11,${PT}$C$2:$C$11,A${r})`);
+    setCell(ms, "E" + r, `=SUMIFS(${PT}$G$2:$G$11,${PT}$C$2:$C$11,A${r})/(D${r}*DaysInMonth)`, { fmt: "pct" });
+    setCell(ms, "F" + r, `=B${r}/$B$10`, { type: "progress" });
+  }
+  setCell(ms, "A27", "Property Lookup", H); setCell(ms, "B27", "", H);
+  setCell(ms, "A28", "Property ID"); setCell(ms, "B28", "HM-GOA-01", { bg: "input" });
+  setCell(ms, "A29", "Property"); setCell(ms, "B29", `=XLOOKUP(B28,${PT}A2:A11,${PT}B2:B11,"Not found")`);
+  setCell(ms, "A30", "Net Revenue"); setCell(ms, "B30", `=XLOOKUP(B28,${PT}A2:A11,${PT}K2:K11,0)`, { fmt: "inr" });
+  setCell(ms, "A31", "Status"); setCell(ms, "B31", `=XLOOKUP(B28,${PT}A2:A11,${PT}L2:L11,"-")`, { type: "status" });
+  setCell(ms, "A33", "Active properties, A to Z", H);
+  setCell(ms, "A34", `=SORT(FILTER(${PT}B2:B11,${PT}L2:L11="Active"))`);
+
+  const s1 = { id: "s_portfolio", name: "Portfolio Tracker", cells: p, colW: { 0: 104, 1: 210, 2: 92, 3: 66, 4: 96, 5: 96, 6: 104, 7: 100, 8: 96, 9: 136, 10: 136, 11: 104, 12: 120, 13: 132 }, rowH: {}, rows: 100, cols: 26, freezeRow: true, freezeCol: true,
+    cf: [{ id: "cf1", range: "E2:E11", type: "heat", color: "emerald" }, { id: "cf2", range: "I2:I11", type: "gt", value: "0.6", color: "rose" }, { id: "cf3", range: "K2:K11", type: "bar", color: "amber" }],
+    validation: Object.fromEntries(Array.from({ length: 10 }, (_, i) => ["L" + (i + 2), ["Active", "Review", "Paused"]])), sliders: {}, filter: null,
+    charts: [{ id: "ch1", type: "bar", range: "B1:K11", title: "Net Revenue by Property", show: ["Net Revenue (₹)"] }] };
+  const s2 = { id: "s_summary", name: "Management Summary", cells: ms, colW: { 0: 230, 1: 170, 2: 110, 3: 90, 4: 100, 5: 150 }, rowH: { 0: 34 }, rows: 100, cols: 26, freezeRow: false, freezeCol: false,
+    cf: [], validation: { B28: rows.map((r) => r[0]) }, sliders: { B5: { min: 0.5, max: 0.95, step: 0.01 } }, filter: null,
+    charts: [{ id: "ch2", type: "donut", range: "A20:B25", title: "Net Revenue by City", show: null }] };
+  return {
+    version: 2, title: "HM Portfolio Workbook — Nov 2026", sheets: [s1, s2], activeSheet: s1.id,
+    names: { OTACommission: { sheet: s2.id, ref: "B4" }, TargetOcc: { sheet: s2.id, ref: "B5" }, DaysInMonth: { sheet: s2.id, ref: "B6" } },
+    snapshots: [],
+  };
+}
+function makeBlankSheet(name) { return { id: "s_" + uid(), name, cells: {}, colW: {}, rowH: {}, rows: 100, cols: 26, freezeRow: false, freezeCol: false, cf: [], validation: {}, sliders: {}, filter: null, charts: [] }; }
+function makeBlankWorkbook() { const s = makeBlankSheet("Sheet1"); return { version: 2, title: "Untitled Workbook", sheets: [s], activeSheet: s.id, names: {}, snapshots: [] }; }
+
+const LS = {
+  get(k, d) { try { const v = window.localStorage.getItem(k); return v === null ? d : JSON.parse(v); } catch (e) { return d; } },
+  set(k, v) { try { window.localStorage.setItem(k, JSON.stringify(v)); return true; } catch (e) { return false; } },
+  del(k) { try { window.localStorage.removeItem(k); } catch (e) { /* storage blocked */ } },
+};
+function validWorkbook(w) { return w && Array.isArray(w.sheets) && w.sheets.length && w.sheets.every((s) => s && s.id && s.name && s.cells && typeof s.cells === "object"); }
+function normalizeWorkbook(w) {
+  const out = { version: 2, title: w.title || "Untitled Workbook", names: w.names || {}, snapshots: Array.isArray(w.snapshots) ? w.snapshots : [], activeSheet: w.activeSheet };
+  out.sheets = w.sheets.map((s) => ({ colW: {}, rowH: {}, rows: 100, cols: 26, freezeRow: false, freezeCol: false, cf: [], validation: {}, sliders: {}, filter: null, charts: [], ...s }));
+  if (!out.sheets.find((s) => s.id === out.activeSheet)) out.activeSheet = out.sheets[0].id;
+  return out;
+}
+/* =====================================================================
+ * Section 3: command catalogue, Hinglish aliases, fuzzy search, local NLP,
+ * insights, KPI extraction, audit, CF evaluation, import/export.
+ * ===================================================================== */
+
+/* ---------- command catalogue ---------- */
+const ACTIONS = [
+  // functions
+  { id: "fn:SUM", group: "Formulas", label: "SUM — total of selection", kw: ["sum", "total", "add", "autosum"], hi: ["jodo", "total karo", "yog", "hisab", "kul", "joda", "sum karo", "jod", "जोड़ो", "योग", "कुल", "बेरीज"] },
+  { id: "fn:AVERAGE", group: "Formulas", label: "AVERAGE — mean of selection", kw: ["average", "mean", "avg"], hi: ["ausat", "average nikalo", "madhyam", "औसत", "सरासरी"] },
+  { id: "fn:COUNT", group: "Formulas", label: "COUNT — count numbers", kw: ["count", "how many", "number of"], hi: ["gino", "ginti", "kitne", "गिनो", "गिनती", "मोजा"] },
+  { id: "fn:MAX", group: "Formulas", label: "MAX — largest value", kw: ["max", "maximum", "highest", "largest"], hi: ["sabse bada", "sabse zyada", "sabse jyada", "सबसे बड़ा", "सर्वात मोठा"] },
+  { id: "fn:MIN", group: "Formulas", label: "MIN — smallest value", kw: ["min", "minimum", "lowest", "smallest"], hi: ["sabse chhota", "sabse kam", "सबसे छोटा", "सर्वात लहान"] },
+  { id: "fn:MEDIAN", group: "Formulas", label: "MEDIAN — middle value", kw: ["median", "middle"], hi: ["beech ka", "madhyika"] },
+  { id: "fn:XLOOKUP", group: "Formulas", label: "XLOOKUP — find a value in a table", kw: ["xlookup", "lookup", "find value", "vlookup", "search table"], hi: ["dhundo", "khojo", "talaash", "dhoondo", "ढूंढो", "खोजो", "शोधा"] },
+  { id: "fn:COUNTIF", group: "Formulas", label: "COUNTIF — count matching", kw: ["countif", "count if", "count where"], hi: ["sharat se gino", "kitne hai jaha"] },
+  { id: "fn:SUMIFS", group: "Formulas", label: "SUMIFS — total with conditions", kw: ["sumifs", "sumif", "sum where", "conditional sum"], hi: ["jaha total", "sharat wala total"] },
+  { id: "fn:IF", group: "Formulas", label: "IF — condition", kw: ["if", "condition", "logic"], hi: ["agar", "yadi", "अगर"] },
+  { id: "fn:UNIQUE", group: "Formulas", label: "UNIQUE — distinct list (spills)", kw: ["unique", "distinct"], hi: ["alag alag naam", "ek baar"] },
+  { id: "fn:FILTER", group: "Formulas", label: "FILTER — rows that match (spills)", kw: ["filter formula", "filter rows"], hi: ["chhaano"] },
+  { id: "fn:SORT", group: "Formulas", label: "SORT — sorted copy (spills)", kw: ["sort formula", "sorted list"], hi: ["kram wali list"] },
+  { id: "fn:SPARKLINE", group: "Formulas", label: "SPARKLINE — in-cell trend line", kw: ["sparkline", "trend", "mini chart"], hi: ["chhota graph", "trend dikhao"] },
+  { id: "fn:PMT", group: "Formulas", label: "PMT — loan EMI", kw: ["pmt", "emi", "loan payment"], hi: ["emi nikalo", "kist"] },
+  // hospitality
+  { id: "hm:revpar", group: "Hospitality", label: "RevPAR = ARR × Occupancy %", kw: ["revpar", "revenue per available room"], hi: ["revpar nikalo"] },
+  { id: "hm:arr", group: "Hospitality", label: "ARR = Room Revenue ÷ Room Nights", kw: ["arr", "average room rate"], hi: ["arr nikalo", "kamre ka rate"] },
+  { id: "hm:adr", group: "Hospitality", label: "ADR = Room Revenue ÷ Room Nights", kw: ["adr", "average daily rate"], hi: ["adr nikalo"] },
+  { id: "hm:occ", group: "Hospitality", label: "Occupancy % = Room Nights ÷ (Rooms × Days)", kw: ["occ", "occupancy"], hi: ["occupancy nikalo", "kitne kamre bhare"] },
+  { id: "hm:ota", group: "Hospitality", label: "OTA Commission = Gross × OTA Share × OTACommission", kw: ["ota", "commission", "booking com", "agoda", "mmt"], hi: ["ota kharcha", "commission nikalo"] },
+  { id: "hm:roomnights", group: "Hospitality", label: "Room Nights = Rooms × Occupancy × Days", kw: ["room nights", "roomnights", "rn"], hi: ["kamra raatein"] },
+  // format & clean
+  { id: "fmt:inr", group: "Format", label: "₹ Indian format (12,34,567)", kw: ["rupee", "inr", "indian currency"], hi: ["rupee", "rupaye", "paisa", "lakh", "crore", "rupay", "रुपये", "पैसा", "लाख", "करोड़"] },
+  { id: "fmt:lakh", group: "Format", label: "₹ Lakh / Crore short (₹1.23 Cr)", kw: ["lakh crore short", "compact rupee"], hi: ["lakh mein dikhao", "crore mein dikhao"] },
+  { id: "fmt:usd", group: "Format", label: "$ US Dollar format", kw: ["dollar", "usd"], hi: ["dollar mein"] },
+  { id: "fmt:pct", group: "Format", label: "% Percent format", kw: ["percent", "percentage"], hi: ["pratishat", "pratishat mein", "टक्का", "प्रतिशत"] },
+  { id: "fmt:bold", group: "Format", label: "Bold", kw: ["bold", "strong"], hi: ["mota karo", "gaadha"] },
+  { id: "type:checkbox", group: "Format", label: "Smart type: Checkbox", kw: ["checkbox", "tick box"], hi: ["tick lagao", "sahi galat"] },
+  { id: "type:status", group: "Format", label: "Smart type: Status Pill", kw: ["status pill", "status", "badge"], hi: ["status dikhao"] },
+  { id: "type:progress", group: "Format", label: "Smart type: Progress Bar", kw: ["progress bar", "progress"], hi: ["pragati", "kitna hua"] },
+  { id: "cf", group: "Clean", label: "Conditional formatting…", kw: ["conditional formatting", "highlight", "heatmap", "data bars", "color rules"], hi: ["rang bharo", "highlight karo", "rang lagao", "rang", "रंग भरो"] },
+  { id: "dedupe", group: "Clean", label: "Remove duplicates", kw: ["remove duplicates", "dedupe", "unique rows"], hi: ["duplicate hatao", "double hatao", "dohraav hatao", "dobara wale hatao"] },
+  { id: "trim", group: "Clean", label: "Trim extra spaces", kw: ["trim", "clean spaces"], hi: ["space hatao", "safai karo"] },
+  { id: "split", group: "Clean", label: "Split column…", kw: ["split column", "text to columns", "separate"], hi: ["alag karo", "todo", "split karo", "tukde karo"] },
+  { id: "fillblanks", group: "Clean", label: "Fill down blanks", kw: ["fill blanks", "fill down", "fill empty"], hi: ["khali bharo", "blank bharo", "khaali bharo"] },
+  { id: "sort:asc", group: "Clean", label: "Sort column A → Z / small → big", kw: ["sort ascending", "sort", "a to z"], hi: ["chhota se bada", "sort karo", "kram se lagao"] },
+  { id: "sort:desc", group: "Clean", label: "Sort column Z → A / big → small", kw: ["sort descending", "z to a"], hi: ["bada se chhota", "ulta kram"] },
+  { id: "filter:value", group: "Clean", label: "Filter by selected value", kw: ["filter", "show only"], hi: ["sirf yeh dikhao", "chhaano"] },
+  { id: "filter:clear", group: "Clean", label: "Clear filter", kw: ["clear filter", "show all rows"], hi: ["sab dikhao", "filter hatao"] },
+  { id: "validation", group: "Clean", label: "Dropdown list (data validation)…", kw: ["dropdown", "data validation", "list"], hi: ["dropdown banao", "list banao"] },
+  { id: "freeze:row", group: "View", label: "Freeze top row", kw: ["freeze top row", "freeze header", "lock header"], hi: ["upar lock karo", "header fix", "header lock", "upar wala fix"] },
+  { id: "freeze:col", group: "View", label: "Freeze first column", kw: ["freeze first column", "lock column"], hi: ["pehla column lock", "baayen lock"] },
+  { id: "find", group: "View", label: "Find & Replace", kw: ["find", "replace", "search cells"], hi: ["dhundo aur badlo", "badlo"] },
+  // panels & output
+  { id: "chart", group: "Insights", label: "Insert chart from selection", kw: ["chart", "graph", "plot", "visualize"], hi: ["chart banao", "graph", "graph banao", "chitra", "आलेख", "तक्ता"] },
+  { id: "pivot", group: "Insights", label: "Pivot table builder", kw: ["pivot", "summary table", "group by", "report"], hi: ["summary banao", "report", "pivot banao", "saransh", "सारांश"] },
+  { id: "copilot", group: "Insights", label: "Open Copilot", kw: ["copilot", "ai", "assistant", "ask"], hi: ["poocho", "madad", "sahayak"] },
+  { id: "insights", group: "Insights", label: "Auto-Insights for this sheet", kw: ["insights", "analyze", "analysis", "what stands out"], hi: ["kya khaas hai", "vishleshan", "insight do"] },
+  { id: "whatsapp", group: "Share", label: "Copy WhatsApp KPI summary", kw: ["whatsapp", "share summary", "kpi message"], hi: ["whatsapp", "whatsapp bhejo", "msg banao", "message banao"] },
+  { id: "export:xlsx", group: "Share", label: "Export Excel (.xlsx, all sheets)", kw: ["export excel", "download excel", "xlsx", "save as excel", "xls"], hi: ["download karo", "excel nikalo", "excel banao", "export karo"] },
+  { id: "export:csv", group: "Share", label: "Export CSV (this sheet)", kw: ["export csv", "download csv"], hi: ["csv nikalo"] },
+  { id: "export:json", group: "Share", label: "Export JSON (workbook)", kw: ["export json", "backup"], hi: ["json nikalo", "backup lo"] },
+  { id: "import", group: "Share", label: "Import CSV / TSV / JSON / XLSX…", kw: ["import", "open file", "upload"], hi: ["file kholo", "upload karo", "data daalo"] },
+  { id: "sheet:add", group: "Workbook", label: "Add sheet", kw: ["new sheet", "add sheet"], hi: ["naya sheet"] },
+  { id: "wb:new", group: "Workbook", label: "New blank workbook", kw: ["new workbook", "blank", "start fresh"], hi: ["naya workbook", "khaali workbook"] },
+  { id: "wb:sample", group: "Workbook", label: "Reload Hospitality Minds sample", kw: ["sample", "demo data", "reset sample"], hi: ["demo dikhao", "sample wapas"] },
+  { id: "dark", group: "View", label: "Toggle dark mode", kw: ["dark mode", "light mode", "theme"], hi: ["andhera", "raat mode", "dark karo"] },
+  // power features
+  { id: "slider", group: "Power", label: "Convert cell to Live What-If Slider…", kw: ["slider", "what if", "scenario", "live slider"], hi: ["slider banao", "agar to", "kya hoga agar", "what if karo"] },
+  { id: "whatif", group: "Power", label: "What-If sliders panel", kw: ["what if panel", "scenario panel", "sliders"], hi: ["sab slider dikhao", "scenario dikhao"] },
+  { id: "goalseek", group: "Power", label: "Goal Seek…", kw: ["goal seek", "solve", "target value", "back solve"], hi: ["goal seek", "target set karo", "lakshya", "kitna chahiye", "target pe pahuncho"] },
+  { id: "xray", group: "Power", label: "Formula X-Ray (precedents / dependents)", kw: ["xray", "x-ray", "trace precedents", "trace dependents", "explain formula"], hi: ["formula samjhao", "kahan se aaya", "formula dikhao", "kiske upar"] },
+  { id: "audit", group: "Power", label: "Smart Audit & Anomaly Guard", kw: ["audit", "check errors", "anomaly", "outliers", "validate"], hi: ["audit karo", "galti dhundo", "jaanch karo", "check karo", "gadbad dhundo"] },
+  { id: "snapshot", group: "Power", label: "Save named checkpoint (snapshot)", kw: ["snapshot", "checkpoint", "save version", "time travel"], hi: ["snapshot lo", "checkpoint", "save point", "yaad rakho", "abhi ka save"] },
+  { id: "diff", group: "Power", label: "Visual diff vs latest snapshot", kw: ["diff", "compare", "changes", "what changed"], hi: ["farak dikhao", "badlav dikhao", "kya badla", "compare karo"] },
+  { id: "present", group: "Power", label: "Present / Boss Mode", kw: ["present", "presentation", "boss mode", "screen share", "executive report"], hi: ["boss mode", "present karo", "boss ko dikhao", "presentation banao"] },
+];
+const ACTION_BY_ID = Object.fromEntries(ACTIONS.map((a) => [a.id, a]));
+
+/* ---------- fuzzy search ---------- */
+const norm = (s) => String(s).toLowerCase().normalize("NFKD").replace(/[̀-ͯ]/g, "").replace(/[^\p{L}\p{N}\s]/gu, " ").replace(/\s+/g, " ").trim();
+function lev(a, b) {
+  if (a === b) return 0; if (!a.length) return b.length; if (!b.length) return a.length;
+  let prev = Array.from({ length: b.length + 1 }, (_, i) => i);
+  for (let i = 1; i <= a.length; i++) {
+    const cur = [i];
+    for (let j = 1; j <= b.length; j++) cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+    prev = cur;
+  }
+  return prev[b.length];
+}
+const tokSim = (q, t) => { if (t.startsWith(q)) return q.length >= 2 ? 0.95 : 0.6; if (t.includes(q) && q.length >= 3) return 0.8; const d = lev(q, t); return 1 - d / Math.max(q.length, t.length); };
+function phraseScore(query, phrase) {
+  const q = norm(query), p = norm(phrase); if (!q || !p) return 0;
+  if (p === q) return 1.2; if (p.startsWith(q)) return 1.05; if (p.includes(q)) return 0.95;
+  const qt = q.split(" "), pt = p.split(" ");
+  let total = 0; for (const a of qt) { let best = 0; for (const b of pt) best = Math.max(best, tokSim(a, b)); total += best; }
+  const avg = total / qt.length; const coverage = Math.min(1, qt.length / pt.length);
+  return avg * (0.85 + 0.15 * coverage);
+}
+function searchActions(query, customWords) {
+  const q = norm(query);
+  if (!q) return ACTIONS.filter((a) => ["Power", "Insights"].includes(a.group) || a.id === "fn:SUM").map((a) => ({ a, score: 1, via: "" }));
+  const res = [];
+  for (const a of ACTIONS) {
+    let best = phraseScore(q, a.label); let via = "";
+    for (const k of a.kw) { const s = phraseScore(q, k); if (s > best) { best = s; via = ""; } }
+    for (const h of a.hi) { const s = phraseScore(q, h) + 0.02; if (s > best) { best = s; via = h; } }
+    for (const [w, id] of Object.entries(customWords || {})) if (id === a.id) { const s = phraseScore(q, w) + 0.05; if (s > best) { best = s; via = w + " (my word)"; } }
+    if (best >= 0.62) res.push({ a, score: best, via });
+  }
+  return res.sort((x, y) => y.score - x.score).slice(0, 14);
+}
+
+/* ---------- table analysis helpers ---------- */
+function sheetTable(sheet, values) {
+  const ur = usedRange(sheet); if (!ur) return null;
+  const val = (r, c) => { const v = values.get(A(r, c)); return v === undefined ? null : v; };
+  const headers = []; for (let c = 0; c <= ur.c2; c++) { const v = val(0, c); headers.push(v === null ? "" : toStr(v)); }
+  const rows = [];
+  for (let r = 1; r <= ur.r2; r++) {
+    const row = []; let filled = 0; let isTotal = false;
+    for (let c = 0; c <= ur.c2; c++) { const v = val(r, c); row.push(v); if (v !== null && v !== "") filled++; if (typeof v === "string" && /\btotal\b/i.test(v)) isTotal = true; }
+    if (filled >= 2 && !isTotal) rows.push({ r, cells: row });
+  }
+  const colInfo = headers.map((h, c) => {
+    const vals = rows.map((x) => x.cells[c]).filter((v) => v !== null && v !== "");
+    const nums = vals.filter((v) => typeof v === "number");
+    const style = (sheet.cells[A(rows[0] ? rows[0].r : 1, c)] || {}).s || {};
+    return { c, header: h, numeric: vals.length > 0 && nums.length / vals.length >= 0.8, count: vals.length, fmt: style.fmt, type: style.type };
+  });
+  const labelCol = colInfo.find((ci) => !ci.numeric && ci.count && /property|hotel|name|outlet|item/i.test(ci.header) && !/\bid\b|code/i.test(ci.header)) || colInfo.find((ci) => !ci.numeric && ci.count && !/\bid\b|code/i.test(ci.header)) || colInfo.find((ci) => !ci.numeric && ci.count);
+  return { ur, headers, rows, colInfo, labelCol };
+}
+function findCol(tbl, re, numeric) { return tbl.colInfo.find((ci) => re.test(ci.header) && (numeric === undefined || ci.numeric === numeric)); }
+
+/* ---------- KPI extraction (WhatsApp + Boss Mode) ---------- */
+function extractKPIs(wb, engine) {
+  const order = [wb.sheets.find((s) => s.id === wb.activeSheet), ...wb.sheets].filter(Boolean);
+  for (const sh of order) {
+    const { values } = engine.computeSheet(sh.id); const t = sheetTable(sh, values); if (!t) continue;
+    const rev = findCol(t, /net\s*rev/i, true) || findCol(t, /gross\s*rev|revenue|sales/i, true);
+    if (!rev) continue;
+    const occ = findCol(t, /occ/i, true); const arr = findCol(t, /\b(arr|adr)\b/i, true); const rooms = findCol(t, /^rooms?\b/i, true); const rn = findCol(t, /room\s*nights/i, true);
+    const gross = findCol(t, /gross\s*rev/i, true); const revpar = findCol(t, /revpar/i, true);
+    const num = (row, ci) => (ci && typeof row.cells[ci.c] === "number" ? row.cells[ci.c] : null);
+    const rows = t.rows.filter((row) => num(row, rev) !== null);
+    if (!rows.length) continue;
+    const total = rows.reduce((a, row) => a + num(row, rev), 0);
+    let avgOcc = null, occLabel = "Avg Occupancy";
+    if (occ) { if (rooms) { let w = 0, s = 0; rows.forEach((row) => { const o = num(row, occ), k = num(row, rooms); if (o !== null && k !== null) { s += o * k; w += k; } }); avgOcc = w ? s / w : null; occLabel = "Avg Occupancy (room-weighted)"; } else { const v = rows.map((row) => num(row, occ)).filter((x) => x !== null); avgOcc = v.length ? v.reduce((a, b) => a + b, 0) / v.length : null; } }
+    let avgArr = null;
+    if (arr) { if (rn) { let w = 0, s = 0; rows.forEach((row) => { const a = num(row, arr), k = num(row, rn); if (a !== null && k !== null) { s += a * k; w += k; } }); avgArr = w ? s / w : null; } else { const v = rows.map((row) => num(row, arr)).filter((x) => x !== null); avgArr = v.length ? v.reduce((a, b) => a + b, 0) / v.length : null; } }
+    const top = rows.reduce((b, row) => (num(row, rev) > num(b, rev) ? row : b), rows[0]);
+    const label = t.labelCol ? toStr(top.cells[t.labelCol.c]) : "Row " + (top.r + 1);
+    const grossTotal = gross ? rows.reduce((a, row) => a + (num(row, gross) || 0), 0) : null;
+    const rp = avgArr !== null && avgOcc !== null ? avgArr * avgOcc : revpar ? rows.reduce((a, row) => a + (num(row, revpar) || 0), 0) / rows.length : null;
+    const statusCol = t.colInfo.find((ci) => ci.type === "status" || /status/i.test(ci.header));
+    let active = null; if (statusCol) active = rows.filter((row) => /active|live/i.test(toStr(row.cells[statusCol.c]))).length;
+    return { sheet: sh, revLabel: rev.header.replace(/\s*\(.*?\)\s*/g, "").trim() || "Revenue", total, grossTotal, avgOcc, occLabel, avgArr, revpar: rp, top: label, topValue: num(top, rev), count: rows.length, active };
+  }
+  return null;
+}
+function longDate(d) { return d.getDate() + " " + MONTHS[d.getMonth()] + " " + d.getFullYear(); }
+function whatsappSummary(wb, engine) {
+  const k = extractKPIs(wb, engine);
+  if (!k) return { text: "", kpi: null };
+  const L = [];
+  L.push("*Hospitality Minds | Portfolio Update*");
+  L.push("_" + wb.title + " · " + longDate(new Date()) + "_");
+  L.push("");
+  L.push("*Total " + k.revLabel + ":* " + fmtLakh(k.total) + " (" + formatValue(k.total, "inr") + ")");
+  if (k.grossTotal !== null && /net/i.test(k.revLabel)) L.push("*Gross Revenue:* " + fmtLakh(k.grossTotal));
+  if (k.avgOcc !== null) L.push("*" + k.occLabel + ":* " + formatValue(k.avgOcc, "pct", 1));
+  if (k.avgArr !== null) L.push("*Avg ARR:* " + formatValue(k.avgArr, "inr", 0));
+  if (k.revpar !== null) L.push("*RevPAR:* " + formatValue(k.revpar, "inr", 0));
+  L.push("*Top Property:* " + k.top + " (" + fmtLakh(k.topValue) + ")");
+  L.push("*Properties:* " + k.count + (k.active !== null ? " · " + k.active + " active" : ""));
+  L.push("");
+  L.push("_Born for Hotels. Built for Their Growth._");
+  return { text: L.join("\n"), kpi: k };
+}
+
+/* ---------- auto insights ---------- */
+function autoInsights(sheet, values) {
+  const t = sheetTable(sheet, values); if (!t || !t.rows.length) return ["This sheet has no table yet. Add a header row and some data first."];
+  const out = []; const label = (row) => (t.labelCol ? toStr(row.cells[t.labelCol.c]) : "Row " + (row.r + 1));
+  const fmtFor = (ci, v) => formatValue(v, ci.fmt === "pct" ? "pct" : ci.fmt === "inr" ? "lakh" : ci.fmt || "num", ci.fmt === "pct" ? 1 : undefined);
+  const numCols = t.colInfo.filter((ci) => ci.numeric && ci.header && !/^(jun|jul|aug|sep|oct|nov|dec|jan|feb|mar|apr|may)$/i.test(ci.header));
+  const pri = (ci) => (/net\s*rev/i.test(ci.header) ? 0 : /rev/i.test(ci.header) ? 1 : /revpar/i.test(ci.header) ? 2 : /occ/i.test(ci.header) ? 3 : /arr|adr/i.test(ci.header) ? 4 : 9);
+  numCols.sort((a, b) => pri(a) - pri(b));
+  for (const ci of numCols.slice(0, 4)) {
+    const rows = t.rows.filter((row) => typeof row.cells[ci.c] === "number"); if (rows.length < 2) continue;
+    const vals = rows.map((row) => row.cells[ci.c]); const sum = vals.reduce((a, b) => a + b, 0); const mean = sum / vals.length;
+    const hi = rows.reduce((b, row) => (row.cells[ci.c] > b.cells[ci.c] ? row : b)); const lo = rows.reduce((b, row) => (row.cells[ci.c] < b.cells[ci.c] ? row : b));
+    const isRate = ci.fmt === "pct" || /occ|arr|adr|revpar|share|%/i.test(ci.header);
+    if (isRate) out.push(`${ci.header}: average ${fmtFor(ci, mean)}. Highest is ${label(hi)} at ${fmtFor(ci, hi.cells[ci.c])}; lowest is ${label(lo)} at ${fmtFor(ci, lo.cells[ci.c])}.`);
+    else out.push(`${ci.header}: total ${fmtFor(ci, sum)}. ${label(hi)} leads with ${fmtFor(ci, hi.cells[ci.c])} (${((hi.cells[ci.c] / sum) * 100).toFixed(1)}% of total).`);
+  }
+  const share = findCol(t, /ota/i, true);
+  if (share) { const high = t.rows.filter((row) => typeof row.cells[share.c] === "number" && row.cells[share.c] > 0.6); if (high.length) out.push(`${high.length} ${high.length === 1 ? "property depends" : "properties depend"} on OTAs for more than 60% of bookings: ${high.map(label).join(", ")}. Push direct bookings there to cut commission.`); }
+  const status = t.colInfo.find((ci) => ci.type === "status" || /status/i.test(ci.header));
+  if (status) { const counts = {}; t.rows.forEach((row) => { const s = toStr(row.cells[status.c]); if (s) counts[s] = (counts[s] || 0) + 1; }); out.push("Status mix: " + Object.entries(counts).map(([k, v]) => `${v} ${k}`).join(", ") + "."); }
+  const chk = t.colInfo.find((ci) => ci.type === "checkbox");
+  if (chk) { const done = t.rows.filter((row) => row.cells[chk.c] === true).length; out.push(`${chk.header}: ${done} of ${t.rows.length} done.`); }
+  for (const ci of numCols) {
+    const rows = t.rows.filter((row) => typeof row.cells[ci.c] === "number"); if (rows.length < 5) continue;
+    const vals = rows.map((row) => row.cells[ci.c]); const mean = vals.reduce((a, b) => a + b, 0) / vals.length; const sd = Math.sqrt(vals.reduce((a, b) => a + (b - mean) ** 2, 0) / vals.length);
+    if (!sd) continue; const odd = rows.filter((row) => Math.abs(row.cells[ci.c] - mean) / sd > 2);
+    if (odd.length) { out.push(`${ci.header} looks unusual for ${odd.map((row) => label(row) + " (" + fmtFor(ci, row.cells[ci.c]) + ")").join(", ")}. Worth a check.`); break; }
+  }
+  return out.length ? out : ["No numeric columns found to analyse."];
+}
+
+/* ---------- local NLP for Copilot (English + Hinglish) ---------- */
+const AGG_WORDS = [
+  ["SUM", /\b(total|sum|jodo|jod|yog|kul|hisab|hisaab|joda|add up)\b|बेरीज|जोड़|योग|कुल/i],
+  ["AVERAGE", /\b(average|avg|ausat|mean|madhyam)\b|औसत|सरासरी/i],
+  ["COUNT", /\b(count|gino|ginti|kitne|kitni|how many|number of)\b|गिनो|मोजा/i],
+  ["MAX", /\b(max|maximum|highest|sabse bada|sabse zyada|sabse jyada|top|best|largest)\b|सबसे बड़ा/i],
+  ["MIN", /\b(min|minimum|lowest|sabse chhota|sabse kam|worst|smallest|least)\b|सबसे छोटा/i],
+];
+const COL_SYNONYMS = [[/\b(revenue|kamai|aamdani|income|sales)\b/i, /net\s*rev|revenue/i], [/\b(occ|occupancy|bhara)\b/i, /occ/i], [/\b(arr|adr|rate)\b/i, /\b(arr|adr)\b/i], [/\brevpar\b/i, /revpar/i], [/\b(rooms|kamre|kamra)\b/i, /^rooms?\b/i], [/\bgross\b/i, /gross/i], [/\bnet\b/i, /net/i], [/\bota\b/i, /ota/i], [/room\s*nights/i, /room\s*nights/i]];
+function localCopilot(question, sheet, values, engine) {
+  const q = question.trim(); const t = sheetTable(sheet, values);
+  if (/insight|analy|vishleshan|kya khaas/i.test(q)) return { kind: "insights", items: autoInsights(sheet, values) };
+  if (!t) return { kind: "text", text: "This sheet is empty. Add a table with a header row, then ask again." };
+  const r1 = t.rows.length ? t.rows[0].r : 1; const r2 = t.rows.length ? t.rows[t.rows.length - 1].r : 1;
+  const colRange = (c) => "$" + colName(c) + "$" + (r1 + 1) + ":$" + colName(c) + "$" + (r2 + 1);
+  let agg = null; for (const [name, re] of AGG_WORDS) if (re.test(q)) { agg = name; break; }
+  // split into target part and condition part
+  const condSplit = /\b(jaha|jahan|jaha pe|jahan par|where|jisme|jismein|jinka|jinki|jiska|jiski|for which|with|if|wale|wali|waale)\b/i;
+  const m = condSplit.exec(q); const head = m ? q.slice(0, m.index) : q; const tail = m ? q.slice(m.index + m[0].length) : "";
+  const pickCol = (text, preferNumeric) => {
+    const letter = /\b(?:column|col|kolam|colum)\s+([A-Za-z]{1,2})\b/i.exec(text) || /\b([A-Z]{1,2})\s+(?:column|col|ka|ki|ke)\b/.exec(text);
+    if (letter) { const c = colIndex(letter[1]); if (c <= t.ur.c2) return t.colInfo[c]; }
+    let best = null, bestLen = 0; const nt = " " + norm(text) + " ";
+    for (const ci of t.colInfo) {
+      if (!ci.header) continue; if (preferNumeric !== undefined && ci.numeric !== preferNumeric) continue;
+      const h = norm(ci.header.replace(/\(.*?\)/g, "")); if (h && nt.includes(" " + h + " ") && h.length > bestLen) { best = ci; bestLen = h.length; }
+    }
+    if (best) return best;
+    for (const [qre, hre] of COL_SYNONYMS) if (qre.test(text)) { const ci = t.colInfo.find((x) => hre.test(x.header) && (preferNumeric === undefined || x.numeric === preferNumeric)); if (ci) return ci; }
+    return null;
+  };
+  let target = pickCol(head, true) || (agg && agg !== "COUNT" ? pickCol(q, true) : null);
+  // conditions: value that appears in a text column
+  const conds = [];
+  const condText = tail || q;
+  const nq = " " + norm(condText) + " ";
+  for (const ci of t.colInfo) {
+    if (ci.numeric || !ci.count) continue;
+    const seen = new Set();
+    for (const row of t.rows) {
+      const v = row.cells[ci.c]; if (typeof v !== "string" || !v.trim()) continue; const nv = norm(v);
+      if (nv.length < 2 || seen.has(nv)) continue; seen.add(nv);
+      if (nq.includes(" " + nv + " ")) { if (!conds.find((x) => x.ci.c === ci.c)) conds.push({ ci, crit: v }); }
+    }
+  }
+  const numCond = /\b(?:([A-Za-z][A-Za-z %]*?)\s+)?(\d[\d,.]*)\s*(%?)\s*(se zyada|se jyada|se upar|se adhik|se kam|se neeche|greater than|more than|above|over|less than|below|under)\b/i.exec(condText) ||
+    /\b(greater than|more than|above|over|less than|below|under|>=|<=|>|<)\s*(\d[\d,.]*)\s*(%?)/i.exec(condText);
+  if (numCond) {
+    let num, pct, word;
+    if (/^\d/.test(numCond[2] || "")) { num = parseFloat(numCond[2].replace(/,/g, "")); pct = numCond[3]; word = numCond[4]; } else { word = numCond[1]; num = parseFloat(numCond[2].replace(/,/g, "")); pct = numCond[3]; }
+    const op = /zyada|jyada|upar|adhik|greater|more|above|over|^>$/i.test(word) ? ">" : word === ">=" ? ">=" : word === "<=" ? "<=" : "<";
+    const textBefore = condText.slice(0, numCond.index + (numCond[1] ? numCond[1].length + 1 : 0));
+    const cc = pickCol(textBefore, true) || pickCol(condText.replace(numCond[0], ""), true) || target;
+    if (cc) conds.push({ ci: cc, crit: op + (pct ? num / 100 : num) });
+  }
+  if (!agg && conds.length && target) agg = "SUM";
+  if (!agg) {
+    if (/top|best|sabse/i.test(q)) agg = "MAX";
+    else return { kind: "help" };
+  }
+  if (agg === "COUNT") {
+    if (!conds.length) { const ci = target || t.labelCol; if (!ci) return { kind: "help" }; const f = `=COUNTA(${colRange(ci.c)})`; return finish(f, `Count of ${ci.header || "rows"}`); }
+    const f = `=COUNTIFS(${conds.map((x) => colRange(x.ci.c) + "," + critText(x.crit)).join(",")})`;
+    return finish(f, `Count where ${conds.map(condLabel).join(" and ")}`);
+  }
+  if (!target) return { kind: "help", text: "I couldn't tell which column to use. Name it by header (for example Net Revenue) or by letter (Column K)." };
+  if (agg === "MAX" || agg === "MIN") {
+    const label = t.labelCol;
+    if (conds.length) {
+      const inner = `${agg}IFS(${colRange(target.c)},${conds.map((x) => colRange(x.ci.c) + "," + critText(x.crit)).join(",")})`;
+      const f = label && /which|kaun|kis|wali|wala|property|hotel|kaunsa|kaunsi/i.test(q) ? `=XLOOKUP(${aggFallback(agg, target, conds, colRange)},${colRange(target.c)},${colRange(label.c)})` : "=" + aggFallback(agg, target, conds, colRange);
+      void inner; return finish(f, `${agg === "MAX" ? "Highest" : "Lowest"} ${target.header} where ${conds.map(condLabel).join(" and ")}`);
+    }
+    if (label && /which|kaun|kis|wali|wala|property|hotel|kaunsa|kaunsi|top|best|worst/i.test(q)) {
+      const f = `=XLOOKUP(${agg}(${colRange(target.c)}),${colRange(target.c)},${colRange(label.c)})`;
+      return finish(f, `${label.header} with the ${agg === "MAX" ? "highest" : "lowest"} ${target.header}`);
+    }
+    return finish(`=${agg}(${colRange(target.c)})`, `${agg === "MAX" ? "Highest" : "Lowest"} ${target.header}`);
+  }
+  const fnName = agg === "SUM" ? "SUMIFS" : "AVERAGEIFS";
+  if (!conds.length) return finish(`=${agg}(${colRange(target.c)})`, `${agg === "SUM" ? "Total" : "Average"} ${target.header}`);
+  const f = `=${fnName}(${colRange(target.c)},${conds.map((x) => colRange(x.ci.c) + "," + critText(x.crit)).join(",")})`;
+  return finish(f, `${agg === "SUM" ? "Total" : "Average"} ${target.header} where ${conds.map(condLabel).join(" and ")}`);
+
+  function finish(formula, title) {
+    const v = engine.evalFormulaText(formula, sheet.id);
+    const fmt = target && target.fmt ? target.fmt : undefined;
+    return { kind: "formula", title, formula, value: v, display: formatValue(v, typeof v === "number" ? fmt : undefined) };
+  }
+}
+function aggFallback(agg, target, conds, colRange) {
+  // MAXIFS/MINIFS via MAX(FILTER(...))
+  const inc = conds.map((x) => { const crit = String(x.crit); const m = /^(<=|>=|<>|<|>|=)?(.*)$/.exec(crit); const op = m[1] || "="; const rhs = /^-?\d+(\.\d+)?$/.test(m[2]) ? m[2] : '"' + m[2] + '"'; return `(${colRange(x.ci.c)}${op}${rhs})`; }).join("*");
+  return `${agg}(FILTER(${colRange(target.c)},${inc}))`;
+}
+const critText = (crit) => (typeof crit === "number" ? String(crit) : '"' + String(crit).replace(/"/g, '""') + '"');
+const condLabel = (x) => { const s = String(x.crit); const m = /^(<=|>=|<>|<|>)(.*)$/.exec(s); return m ? `${x.ci.header} ${m[1]} ${x.ci.fmt === "pct" ? formatValue(parseFloat(m[2]), "pct") : m[2]}` : `${x.ci.header} = ${s}`; };
+
+/* ---------- conditional formatting ---------- */
+const CF_COLORS = { emerald: [16, 185, 129], rose: [244, 63, 94], amber: [217, 160, 40], sky: [14, 165, 233], violet: [139, 92, 246] };
+function evalCF(sheet, values) {
+  const out = new Map();
+  for (const rule of sheet.cf || []) {
+    const g = parseRangeA1(rule.range); if (!g) continue;
+    const cells = []; for (let r = g.r1; r <= g.r2; r++) for (let c = g.c1; c <= g.c2; c++) cells.push({ addr: A(r, c), v: values.get(A(r, c)) ?? null });
+    const nums = cells.map((x) => x.v).filter((v) => typeof v === "number");
+    const rgb = CF_COLORS[rule.color] || CF_COLORS.amber;
+    const tint = (a) => `rgba(${rgb[0]},${rgb[1]},${rgb[2]},${a})`;
+    const mark = (addr, obj) => out.set(addr, { ...(out.get(addr) || {}), ...obj });
+    const rv = parseLiteral(rule.value);
+    if (rule.type === "heat" || rule.type === "bar") {
+      if (!nums.length) continue; const mn = Math.min(...nums), mx = Math.max(...nums);
+      for (const x of cells) if (typeof x.v === "number") { const p = mx === mn ? 1 : (x.v - mn) / (mx - mn); if (rule.type === "heat") mark(x.addr, { bg: tint(0.08 + p * 0.42) }); else mark(x.addr, { bar: Math.max(0.04, mx > 0 ? Math.max(0, x.v) / Math.max(Math.abs(mx), Math.abs(mn)) : p), barColor: tint(0.38) }); }
+    } else if (rule.type === "dup") {
+      const cnt = new Map(); cells.forEach((x) => { if (x.v === null || x.v === "") return; const k = toStr(x.v).toLowerCase(); cnt.set(k, (cnt.get(k) || 0) + 1); });
+      cells.forEach((x) => { if (x.v !== null && x.v !== "" && cnt.get(toStr(x.v).toLowerCase()) > 1) mark(x.addr, { bg: tint(0.28) }); });
+    } else if (rule.type === "top" || rule.type === "bottom") {
+      const n = Math.max(1, Math.floor(toNum(rv) || 3)); const sorted = [...nums].sort((a, b) => (rule.type === "top" ? b - a : a - b)); const cut = sorted[Math.min(n, sorted.length) - 1];
+      cells.forEach((x) => { if (typeof x.v === "number" && (rule.type === "top" ? x.v >= cut : x.v <= cut)) mark(x.addr, { bg: tint(0.3) }); });
+    } else {
+      cells.forEach((x) => {
+        let hit = false; const v = x.v;
+        if (rule.type === "gt") hit = typeof v === "number" && typeof rv === "number" && v > rv;
+        if (rule.type === "lt") hit = typeof v === "number" && typeof rv === "number" && v < rv;
+        if (rule.type === "eq") hit = v !== null && toStr(v).toLowerCase() === toStr(rv).toLowerCase();
+        if (rule.type === "contains") hit = v !== null && toStr(v).toLowerCase().includes(String(rule.value || "").toLowerCase()) && String(rule.value || "") !== "";
+        if (hit) mark(x.addr, { bg: tint(0.26) });
+      });
+    }
+  }
+  return out;
+}
+
+/* ---------- smart audit ---------- */
+function runAudit(wb, engine) {
+  const issues = [];
+  const graph = buildDependencyGraph(wb);
+  const cyc = findCycles(wb, graph);
+  for (const sh of wb.sheets) {
+    const { values } = engine.computeSheet(sh.id); const ur = usedRange(sh); if (!ur) continue;
+    const cellAt = (r, c) => sh.cells[A(r, c)];
+    const isTotalRow = (r) => { for (let c = 0; c <= ur.c2; c++) { const v = values.get(A(r, c)); if (typeof v === "string" && /\btotal\b/i.test(v)) return true; } return false; };
+    // errors + cycles
+    for (const [addr, v] of values) if (isErr(v) && sh.cells[addr] && isFormula(sh.cells[addr].v)) {
+      const p = parseA1(addr); const k = keyOf(sh.id, p.r, p.c);
+      issues.push({ sid: sh.id, addr, kind: cyc.has(k) ? "cycle" : "error", sev: "high", msg: cyc.has(k) ? "Circular reference: this formula depends on itself." : `${v.err}${v.msg ? " — " + v.msg : ""}` });
+    }
+    for (let c = 0; c <= ur.c2; c++) {
+      const header = toStr(values.get(A(0, c)) ?? "");
+      const dataRows = []; for (let r = 1; r <= ur.r2; r++) { const cell = cellAt(r, c); if (cell && cell.v !== "" && cell.v !== undefined && !isTotalRow(r)) dataRows.push(r); }
+      const formulaRows = dataRows.filter((r) => isFormula(cellAt(r, c).v));
+      // (a) hardcoded numbers inside formula columns: a typed number that breaks a run of matching formulas
+      if (formulaRows.length >= 2 && formulaRows.length / dataRows.length >= 0.6) {
+        const sigAt = (r) => { const cl = cellAt(r, c); return cl && isFormula(cl.v) ? formulaSignature(cl.v, r, c) : null; };
+        for (const r of dataRows) {
+          const raw = cellAt(r, c).v; if (isFormula(raw) || typeof parseLiteral(raw) !== "number") continue;
+          const up = sigAt(r - 1), dn = sigAt(r + 1), up2 = sigAt(r - 2), dn2 = sigAt(r + 2);
+          const broken = (up && dn && up === dn) || (up && up2 && up === up2 && !dn) || (dn && dn2 && dn === dn2 && !up);
+          if (broken) issues.push({ sid: sh.id, addr: A(r, c), kind: "hardcode", sev: "high", msg: `Typed number ${formatValue(parseLiteral(raw), (cellAt(r, c).s || {}).fmt)} sits in a column of formulas${header ? " (" + header + ")" : ""}. It will not update when inputs change.` });
+        }
+      }
+      for (const r of formulaRows) {
+        const lits = formulaNumericLiterals(cellAt(r, c).v).filter((n) => ![0, 1, 2, 10, 12, 100, 1000].includes(n));
+        const raw = cellAt(r, c).v;
+        if (lits.length && !/^=\s*(ROUND|SPARKLINE|INDEX|LEFT|RIGHT|MID|SEQUENCE)/i.test(raw)) issues.push({ sid: sh.id, addr: A(r, c), kind: "magic", sev: "low", msg: `Constant ${lits.join(", ")} is written inside the formula. Move it to a labelled input cell or a Named Variable.` });
+      }
+      // (b) inconsistent formulas vs neighbours above and below
+      for (let i = 0; i < dataRows.length; i++) {
+        const r = dataRows[i]; const raw = cellAt(r, c).v; if (!isFormula(raw)) continue;
+        const up = cellAt(r - 1, c), dn = cellAt(r + 1, c);
+        if (!up || !dn || !isFormula(up.v) || !isFormula(dn.v) || r - 1 < 1) continue;
+        const su = formulaSignature(up.v, r - 1, c), sd = formulaSignature(dn.v, r + 1, c), sm = formulaSignature(raw, r, c);
+        if (su === sd && sm !== su) issues.push({ sid: sh.id, addr: A(r, c), kind: "inconsistent", sev: "high", msg: `Formula differs from the rows above and below. Neighbours use ${shiftFormula(up.v, 1, 0)}; this cell has ${raw}.` });
+      }
+      // (c) duplicate IDs
+      if (/\b(id|code|key|ref|booking)\b/i.test(header) || (c === 0 && /id|code/i.test(header))) {
+        const seen = new Map();
+        for (const r of dataRows) { const v = values.get(A(r, c)); if (v === null || v === "" || v === undefined) continue; const k = toStr(v).toLowerCase(); if (seen.has(k)) issues.push({ sid: sh.id, addr: A(r, c), kind: "dupid", sev: "high", msg: `Duplicate ID "${toStr(v)}" — first used in ${A(seen.get(k), c)}.` }); else seen.set(k, r); }
+      }
+      // (d) z-score outliers
+      const nums = dataRows.map((r) => ({ r, v: values.get(A(r, c)) })).filter((x) => typeof x.v === "number");
+      if (nums.length >= 6 && header) {
+        const mean = nums.reduce((a, x) => a + x.v, 0) / nums.length; const sd = Math.sqrt(nums.reduce((a, x) => a + (x.v - mean) ** 2, 0) / nums.length);
+        if (sd > 0) for (const x of nums) { const z = (x.v - mean) / sd; if (Math.abs(z) > 2.5) issues.push({ sid: sh.id, addr: A(x.r, c), kind: "outlier", sev: "medium", msg: `${formatValue(x.v, (cellAt(x.r, c) && cellAt(x.r, c).s || {}).fmt)} is ${Math.abs(z).toFixed(1)} standard deviations ${z > 0 ? "above" : "below"} the ${header || "column"} average of ${formatValue(mean, (cellAt(x.r, c) && cellAt(x.r, c).s || {}).fmt)}.` }); }
+      }
+    }
+  }
+  const sevRank = { high: 0, medium: 1, low: 2 };
+  return issues.sort((a, b) => sevRank[a.sev] - sevRank[b.sev]);
+}
+const AUDIT_KINDS = {
+  hardcode: { label: "Hardcoded numbers", tone: "rose" }, inconsistent: { label: "Inconsistent formulas", tone: "rose" }, dupid: { label: "Duplicate IDs", tone: "rose" },
+  outlier: { label: "Statistical outliers (Z > 2.5)", tone: "amber" }, error: { label: "Formula errors", tone: "rose" }, cycle: { label: "Circular references", tone: "rose" }, magic: { label: "Constants inside formulas", tone: "slate" },
+};
+
+/* ---------- snapshot diff ---------- */
+function diffSheet(snapSheet, sheet) {
+  const out = new Map(); if (!snapSheet) return out;
+  const keys = new Set([...Object.keys(snapSheet.cells), ...Object.keys(sheet.cells)]);
+  for (const k of keys) {
+    const a = snapSheet.cells[k] ? snapSheet.cells[k].v ?? "" : ""; const b = sheet.cells[k] ? sheet.cells[k].v ?? "" : "";
+    if (a === b) continue;
+    if (a === "" && b !== "") out.set(k, { kind: "add", before: a, after: b });
+    else if (a !== "" && b === "") out.set(k, { kind: "clear", before: a, after: b });
+    else out.set(k, { kind: "edit", before: a, after: b });
+  }
+  return out;
+}
+
+/* ---------- pivot ---------- */
+function buildPivot(tbl, rowF, colF, valF, agg) {
+  const groups = new Map(); const colKeys = new Set();
+  for (const row of tbl.rows) {
+    const rk = toStr(row.cells[rowF]) || "(blank)"; const ck = colF === -1 ? "Value" : toStr(row.cells[colF]) || "(blank)"; colKeys.add(ck);
+    const v = row.cells[valF]; if (!groups.has(rk)) groups.set(rk, new Map()); const g = groups.get(rk); if (!g.has(ck)) g.set(ck, []); g.get(ck).push(v);
+  }
+  const ag = (list) => {
+    const nums = list.filter((v) => typeof v === "number");
+    switch (agg) { case "COUNT": return list.filter((v) => v !== null && v !== "").length; case "AVG": return nums.length ? nums.reduce((a, b) => a + b, 0) / nums.length : null; case "MIN": return nums.length ? Math.min(...nums) : null; case "MAX": return nums.length ? Math.max(...nums) : null; default: return nums.reduce((a, b) => a + b, 0); }
+  };
+  const cols = [...colKeys].sort((a, b) => cmp(a, b)); const rows = [...groups.keys()].sort((a, b) => cmp(a, b));
+  const matrix = rows.map((rk) => cols.map((ck) => { const l = groups.get(rk).get(ck); return l ? ag(l) : null; }));
+  const all = (fnRows) => ag(fnRows);
+  const rowTotals = rows.map((rk) => all([...groups.get(rk).values()].flat()));
+  const colTotals = cols.map((ck) => all(rows.flatMap((rk) => groups.get(rk).get(ck) || [])));
+  const grand = all(tbl.rows.map((row) => row.cells[valF]));
+  return { rows, cols, matrix, rowTotals, colTotals, grand };
+}
+
+/* ---------- chart data ---------- */
+function chartData(sheet, values, chart) {
+  const g = parseRangeA1(chart.range); if (!g) return null;
+  const grid = []; for (let r = g.r1; r <= g.r2; r++) { const row = []; for (let c = g.c1; c <= g.c2; c++) row.push(values.get(A(r, c)) ?? null); grid.push(row); }
+  if (!grid.length) return null;
+  const width = grid[0].length;
+  const colNumeric = (j, from) => { const vs = grid.slice(from).map((r) => r[j]).filter((v) => v !== null && v !== ""); return vs.length > 0 && vs.filter((v) => typeof v === "number").length / vs.length >= 0.6; };
+  const hasHeader = grid.length > 1 && grid[0].some((v, j) => typeof v === "string" && colNumeric(j, 1));
+  const body = hasHeader ? grid.slice(1) : grid; const start = hasHeader ? 1 : 0;
+  let labelCol = -1; for (let j = 0; j < width; j++) if (!colNumeric(j, start)) { labelCol = j; break; }
+  const series = []; for (let j = 0; j < width; j++) if (j !== labelCol && colNumeric(j, start)) series.push({ j, name: hasHeader ? toStr(grid[0][j]) : "Series " + colName(g.c1 + j), fmt: ((sheet.cells[A(g.r1 + start, g.c1 + j)] || {}).s || {}).fmt });
+  const rows = body.filter((row) => row.some((v) => v !== null && v !== "")).map((row, i) => { const o = { label: labelCol >= 0 ? toStr(row[labelCol]) : String(i + 1) }; series.forEach((s) => { o[s.name] = typeof row[s.j] === "number" ? row[s.j] : null; }); return o; });
+  return { rows, series };
+}
+
+/* ---------- import / export ---------- */
+const XL_PREFIX = { XLOOKUP: "_xlfn.XLOOKUP", IFS: "_xlfn.IFS", CONCAT: "_xlfn.CONCAT", TEXTJOIN: "_xlfn.TEXTJOIN", UNIQUE: "_xlfn.UNIQUE", SORT: "_xlfn._xlws.SORT", FILTER: "_xlfn._xlws.FILTER", SEQUENCE: "_xlfn.SEQUENCE", TEXTSPLIT: "_xlfn.TEXTSPLIT", XOR: "_xlfn.XOR", IFNA: "_xlfn.IFNA" };
+const XL_FMT = { inr: '[>=10000000]"₹"##\\,##\\,##\\,##0;[>=100000]"₹"##\\,##\\,##0;"₹"#,##0', lakh: '[>=10000000]"₹"0.00,,,," Cr";"₹"0.00,," L"', usd: '"$"#,##0', pct: "0.0%", num: "#,##0", date: "dd-mmm-yyyy" };
+function toExcelFormula(raw) {
+  const body = raw.slice(1);
+  let toks; try { toks = tokenize(body); } catch (e) { return body; }
+  let out = ""; let last = 0;
+  for (const t of toks) if (t.t === "func" && XL_PREFIX[t.v]) { out += body.slice(last, t.s) + XL_PREFIX[t.v]; last = t.e; }
+  return out + body.slice(last);
+}
+function buildXlsx(wb, engineFor) {
+  const book = XLSX.utils.book_new();
+  for (const sh of wb.sheets) {
+    const { values, anchors } = engineFor.computeSheet(sh.id);
+    const ws = {}; let maxR = 0, maxC = 0;
+    for (const [addr, cell] of Object.entries(sh.cells)) {
+      const p = parseA1(addr); if (!p || cell.v === undefined || cell.v === "") continue;
+      maxR = Math.max(maxR, p.r); maxC = Math.max(maxC, p.c);
+      const val = values.get(addr); const st = cell.s || {}; const o = {};
+      if (isFormula(cell.v)) {
+        if (/^=\s*SPARKLINE\s*\(/i.test(cell.v)) { o.t = "s"; o.v = ""; }
+        else {
+          o.f = toExcelFormula(cell.v);
+          if (typeof val === "number") { o.t = "n"; o.v = val; } else if (typeof val === "boolean") { o.t = "b"; o.v = val; } else if (isErr(val)) { o.t = "e"; o.v = 0x0f; o.w = val.err; } else { o.t = "s"; o.v = toStr(val); }
+          const an = anchors.get(addr); if (an) o.F = addr + ":" + A(p.r + an.rows - 1, p.c + an.cols - 1);
+        }
+      } else {
+        const lit = parseLiteral(cell.v);
+        if (typeof lit === "number") { o.t = "n"; o.v = lit; } else if (typeof lit === "boolean") { o.t = "b"; o.v = lit; } else { o.t = "s"; o.v = String(cell.v); }
+      }
+      if (st.fmt && XL_FMT[st.fmt]) o.z = XL_FMT[st.fmt];
+      ws[addr] = o;
+    }
+    for (const [addr, v] of values) {
+      if (ws[addr]) continue; const p = parseA1(addr); if (!p) continue; maxR = Math.max(maxR, p.r); maxC = Math.max(maxC, p.c);
+      if (v === null || v === "" || v === undefined || isSpark(v)) continue;
+      ws[addr] = typeof v === "number" ? { t: "n", v } : typeof v === "boolean" ? { t: "b", v } : isErr(v) ? { t: "s", v: v.err } : { t: "s", v: String(v) };
+    }
+    ws["!ref"] = "A1:" + A(Math.max(0, maxR), Math.max(0, maxC));
+    ws["!cols"] = Array.from({ length: maxC + 1 }, (_, c) => ({ wpx: sh.colW[c] || 96 }));
+    if (sh.freezeRow || sh.freezeCol) ws["!freeze"] = { xSplit: sh.freezeCol ? 1 : 0, ySplit: sh.freezeRow ? 1 : 0 };
+    XLSX.utils.book_append_sheet(book, ws, sh.name.slice(0, 31).replace(/[\\/?*[\]:]/g, " "));
+  }
+  book.Workbook = { Names: Object.entries(wb.names || {}).map(([n, d]) => { const sh = wb.sheets.find((s) => s.id === d.sheet); const g = parseRangeA1(d.ref); return sh && g ? { Name: n, Ref: quoteSheet(sh.name) + "!" + (g.r1 === g.r2 && g.c1 === g.c2 ? "$" + colName(g.c1) + "$" + (g.r1 + 1) : "$" + colName(g.c1) + "$" + (g.r1 + 1) + ":$" + colName(g.c2) + "$" + (g.r2 + 1)) } : null; }).filter(Boolean) };
+  return XLSX.write(book, { bookType: "xlsx", type: "array" });
+}
+function sheetFromXlsx(ws, name) {
+  const sh = makeBlankSheet(name); const ref = ws["!ref"]; if (!ref) return sh;
+  const g = XLSX.utils.decode_range(ref);
+  for (let r = g.s.r; r <= Math.min(g.e.r, 4999); r++) for (let c = g.s.c; c <= Math.min(g.e.c, 199); c++) {
+    const cell = ws[XLSX.utils.encode_cell({ r, c })]; if (!cell) continue;
+    let v; if (cell.f) v = "=" + String(cell.f).replace(/_xlfn\._xlws\.|_xlfn\./g, ""); else if (cell.t === "b") v = cell.v ? "TRUE" : "FALSE"; else if (cell.t === "n") v = String(cell.v); else if (cell.t === "d") v = String(cell.w || cell.v); else v = cell.v === undefined ? "" : String(cell.v);
+    if (v === "") continue;
+    const s = {}; if (cell.z && /%/.test(cell.z)) s.fmt = "pct"; else if (cell.z && /₹/.test(cell.z)) s.fmt = "inr"; else if (cell.z && /\$/.test(cell.z)) s.fmt = "usd";
+    sh.cells[A(r, c)] = Object.keys(s).length ? { v, s } : { v };
+  }
+  sh.rows = Math.max(100, g.e.r + 20); sh.cols = Math.max(26, g.e.c + 3);
+  return sh;
+}
+function sheetFromRows(rows, name) {
+  const sh = makeBlankSheet(name);
+  rows.slice(0, 5000).forEach((row, r) => row.slice(0, 200).forEach((v, c) => { if (v !== "" && v !== null && v !== undefined) sh.cells[A(r, c)] = r === 0 ? { v: String(v), s: { b: 1, bg: "head" } } : { v: String(v) }; }));
+  sh.rows = Math.max(100, rows.length + 20); sh.cols = Math.max(26, Math.max(0, ...rows.map((r) => r.length)) + 3); sh.freezeRow = true;
+  return sh;
+}
+function sheetToCSV(sheet, values, delim) {
+  const ur = usedRange(sheet); if (!ur) return "";
+  let r2 = ur.r2, c2 = ur.c2; for (const k of values.keys()) { const p = parseA1(k); if (p) { r2 = Math.max(r2, p.r); c2 = Math.max(c2, p.c); } }
+  const lines = [];
+  for (let r = 0; r <= r2; r++) { const row = []; for (let c = 0; c <= c2; c++) { const v = values.get(A(r, c)); row.push(csvCell(v === undefined || v === null || isSpark(v) ? "" : plainNumber(v), delim)); } lines.push(row.join(delim)); }
+  return lines.join("\n");
+}
+/* =====================================================================
+ * Section 4: pure workbook operations (insert/delete, sort, fill, clean)
+ * ===================================================================== */
+function mapSheet(wb, sid, fn) { return { ...wb, sheets: wb.sheets.map((s) => (s.id === sid ? fn(s) : s)) }; }
+function patchCells(sheet, patch) {
+  const cells = { ...sheet.cells };
+  for (const [addr, val] of Object.entries(patch)) {
+    if (val === null) { delete cells[addr]; continue; }
+    const cur = cells[addr] || {};
+    const next = { ...cur, ...val };
+    if (val.s !== undefined) next.s = val.s;
+    if ((next.v === undefined || next.v === "") && (!next.s || !Object.keys(next.s).length)) delete cells[addr];
+    else cells[addr] = next;
+  }
+  return { ...sheet, cells };
+}
+function normalizeTyped(text, style) {
+  const s = style ? { ...style } : {};
+  if (typeof text !== "string" || isFormula(text)) return { v: text, s };
+  const t = text.trim();
+  if (/^-?₹\s?[\d,]*\.?\d+$/.test(t)) { const n = parseLiteral(t.replace("₹", "")); if (typeof n === "number") { if (!s.fmt) s.fmt = "inr"; return { v: String(n), s }; } }
+  if (/^-?\$\s?[\d,]*\.?\d+$/.test(t)) { const n = parseLiteral(t.replace("$", "")); if (typeof n === "number") { if (!s.fmt) s.fmt = "usd"; return { v: String(n), s }; } }
+  if (/^-?[\d,]*\.?\d+\s?%$/.test(t)) { const n = parseLiteral(t); if (typeof n === "number") { if (!s.fmt) s.fmt = "pct"; return { v: String(+n.toPrecision(12)), s }; } }
+  if (/^-?\d{1,3}(,\d{2,3})+(\.\d+)?$/.test(t)) { const n = parseLiteral(t); if (typeof n === "number") return { v: String(n), s }; }
+  return { v: text, s };
+}
+
+function structuralChange(wb, sid, axis, at, count) {
+  const target = wb.sheets.find((s) => s.id === sid); if (!target) return wb;
+  const tname = target.name; const key = axis === "row" ? "r" : "c";
+  const moveIdx = (v) => { if (count > 0) return v >= at ? v + count : v; const d = -count; if (v >= at && v < at + d) return null; return v >= at + d ? v - d : v; };
+  const moveKey = (addr) => { const p = parseA1(addr); if (!p) return null; const nv = moveIdx(p[key]); if (nv === null) return null; p[key] = nv; return A(p.r, p.c); };
+  const adjRange = (rg) => { if (!rg) return rg; const f = adjustForStructure("=" + rg, tname, tname, axis, at, count); return f.includes("#REF!") ? null : f.slice(1); };
+  const remap = (obj) => { const o = {}; for (const [k, v] of Object.entries(obj || {})) { const nk = moveKey(k); if (nk) o[nk] = v; } return o; };
+  const remapIdx = (obj) => { const o = {}; for (const [k, v] of Object.entries(obj || {})) { const nk = moveIdx(+k); if (nk !== null) o[nk] = v; } return o; };
+  const sheets = wb.sheets.map((sh) => {
+    const cells = {};
+    for (const [addr, cell] of Object.entries(sh.cells)) {
+      const v = isFormula(cell.v) ? adjustForStructure(cell.v, tname, sh.name, axis, at, count) : cell.v;
+      const na = sh.id === sid ? moveKey(addr) : addr; if (na === null) continue;
+      cells[na] = v === cell.v ? cell : { ...cell, v };
+    }
+    if (sh.id !== sid) return { ...sh, cells };
+    let filter = sh.filter;
+    if (filter && axis === "col") { const nc = moveIdx(filter.c); filter = nc === null ? null : { ...filter, c: nc }; }
+    return {
+      ...sh, cells, filter, validation: remap(sh.validation), sliders: remap(sh.sliders),
+      cf: (sh.cf || []).map((r) => ({ ...r, range: adjRange(r.range) })).filter((r) => r.range),
+      charts: (sh.charts || []).map((ch) => ({ ...ch, range: adjRange(ch.range) })).filter((ch) => ch.range),
+      rows: axis === "row" ? Math.max(10, sh.rows + count) : sh.rows, cols: axis === "col" ? Math.max(5, sh.cols + count) : sh.cols,
+      colW: axis === "col" ? remapIdx(sh.colW) : sh.colW, rowH: axis === "row" ? remapIdx(sh.rowH) : sh.rowH,
+    };
+  });
+  const names = {};
+  for (const [n, d] of Object.entries(wb.names || {})) { if (d.sheet !== sid) { names[n] = d; continue; } const nr = adjRange(d.ref); if (nr) names[n] = { ...d, ref: nr }; }
+  return { ...wb, sheets, names };
+}
+
+/* Detect the contiguous data block below a header row that sort/dedupe act on */
+function dataBlock(sheet, values, sel) {
+  const ur = usedRange(sheet); if (!ur) return null;
+  if (sel && sel.r2 > sel.r1) return { r1: sel.r1 === 0 ? 1 : sel.r1, r2: sel.r2, c1: 0, c2: ur.c2 };
+  const isTotal = (r) => { for (let c = 0; c <= ur.c2; c++) { const v = values.get(A(r, c)); if (typeof v === "string" && /\btotal\b/i.test(v)) return true; } return false; };
+  const blank = (r) => { for (let c = 0; c <= ur.c2; c++) { const cell = sheet.cells[A(r, c)]; if (cell && cell.v !== "" && cell.v !== undefined) return false; } return true; };
+  let r2 = 1; while (r2 + 1 <= ur.r2 && !blank(r2 + 1) && !isTotal(r2 + 1)) r2++;
+  return { r1: 1, r2, c1: 0, c2: ur.c2 };
+}
+function reorderRows(sheet, block, order) {
+  const cells = { ...sheet.cells }; const validation = { ...sheet.validation }; const sliders = { ...sheet.sliders };
+  const saved = order.map((src) => { const row = []; for (let c = block.c1; c <= block.c2; c++) { const a = A(src, c); row.push({ cell: sheet.cells[a], val: sheet.validation[a], sl: sheet.sliders[a] }); } return { src, row }; });
+  for (let r = block.r1; r <= block.r2; r++) for (let c = block.c1; c <= block.c2; c++) { const a = A(r, c); delete cells[a]; delete validation[a]; delete sliders[a]; }
+  saved.forEach(({ src, row }, i) => {
+    const dest = block.r1 + i;
+    row.forEach((o, j) => { const a = A(dest, block.c1 + j); if (o.cell) cells[a] = isFormula(o.cell.v) ? { ...o.cell, v: shiftFormula(o.cell.v, dest - src, 0) } : o.cell; if (o.val) validation[a] = o.val; if (o.sl) sliders[a] = o.sl; });
+  });
+  return { ...sheet, cells, validation, sliders };
+}
+function sortSheet(sheet, values, block, keyCol, dir) {
+  const rows = []; for (let r = block.r1; r <= block.r2; r++) rows.push(r);
+  rows.sort((a, b) => { const x = values.get(A(a, keyCol)) ?? null, y = values.get(A(b, keyCol)) ?? null; if (x === null && y !== null) return 1; if (y === null && x !== null) return -1; const k = cmp(isErr(x) ? x.err : x, isErr(y) ? y.err : y); return dir === "desc" ? -k : k; });
+  return reorderRows(sheet, block, rows);
+}
+function removeDuplicateRows(sheet, values, block, cols) {
+  const seen = new Set(); const keep = []; let removed = 0;
+  for (let r = block.r1; r <= block.r2; r++) {
+    const k = cols.map((c) => toStr(values.get(A(r, c)) ?? "").trim().toLowerCase()).join("\u0001");
+    if (cols.every((c) => (values.get(A(r, c)) ?? "") === "")) { keep.push(r); continue; }
+    if (seen.has(k)) { removed++; continue; } seen.add(k); keep.push(r);
+  }
+  if (!removed) return { sheet, removed };
+  let next = reorderRows(sheet, { ...block, r2: block.r1 + keep.length - 1 }, keep);
+  const cells = { ...next.cells }; for (let r = block.r1 + keep.length; r <= block.r2; r++) for (let c = block.c1; c <= block.c2; c++) delete cells[A(r, c)];
+  next = { ...next, cells };
+  return { sheet: next, removed };
+}
+
+/* Fill handle: series detection + relative formula shifting */
+const ISO_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+const TRAIL_NUM = /^(.*?)(\d+)$/;
+function seriesValue(seq, k, forward) {
+  const lits = seq.map((s) => (s && s.v !== undefined ? s.v : ""));
+  const nums = lits.map((v) => (isFormula(v) ? null : parseLiteral(v)));
+  if (lits.every((v, i) => typeof nums[i] === "number" && v !== "")) {
+    const n = nums.length; const step = n > 1 ? (nums[n - 1] - nums[0]) / (n - 1) : 1;
+    const v = forward ? nums[n - 1] + step * k : nums[0] - step * k; return String(+v.toPrecision(12));
+  }
+  if (lits.every((v) => ISO_RE.test(v))) {
+    const ds = lits.map((v) => Date.UTC(+v.slice(0, 4), +v.slice(5, 7) - 1, +v.slice(8, 10)));
+    const n = ds.length; const step = n > 1 ? (ds[n - 1] - ds[0]) / (n - 1) : 86400000; const t = forward ? ds[n - 1] + step * k : ds[0] - step * k;
+    const d = new Date(t); return d.getUTCFullYear() + "-" + String(d.getUTCMonth() + 1).padStart(2, "0") + "-" + String(d.getUTCDate()).padStart(2, "0");
+  }
+  if (lits.length === 1 && TRAIL_NUM.test(lits[0]) && !isFormula(lits[0])) { const m = TRAIL_NUM.exec(lits[0]); const nv = Math.max(0, +m[2] + (forward ? k : -k)); return m[1] + String(nv).padStart(m[2].length, "0"); }
+  return null;
+}
+function fillFrom(sheet, src, dst) {
+  const patch = {};
+  const vertical = dst.c1 === src.c1 && dst.c2 === src.c2;
+  if (vertical) {
+    const n = src.r2 - src.r1 + 1; const down = dst.r2 > src.r2;
+    for (let c = src.c1; c <= src.c2; c++) {
+      const seq = []; for (let r = src.r1; r <= src.r2; r++) seq.push(sheet.cells[A(r, c)]);
+      const anyFormula = seq.some((s) => s && isFormula(s.v));
+      const targets = []; if (down) for (let r = src.r2 + 1; r <= dst.r2; r++) targets.push(r); else for (let r = src.r1 - 1; r >= dst.r1; r--) targets.push(r);
+      targets.forEach((t, idx) => {
+        const k = idx + 1; const srcRow = down ? src.r1 + ((t - src.r1) % n) : src.r2 - ((src.r2 - t) % n); const base = sheet.cells[A(srcRow, c)];
+        let v;
+        if (anyFormula || !base) v = base ? (isFormula(base.v) ? shiftFormula(base.v, t - srcRow, 0) : base.v) : "";
+        else v = seriesValue(seq, k, down) ?? base.v;
+        patch[A(t, c)] = v === "" && !(base && base.s) ? null : { v, s: base && base.s ? { ...base.s } : undefined };
+      });
+    }
+  } else {
+    const n = src.c2 - src.c1 + 1; const right = dst.c2 > src.c2;
+    for (let r = src.r1; r <= src.r2; r++) {
+      const seq = []; for (let c = src.c1; c <= src.c2; c++) seq.push(sheet.cells[A(r, c)]);
+      const anyFormula = seq.some((s) => s && isFormula(s.v));
+      const targets = []; if (right) for (let c = src.c2 + 1; c <= dst.c2; c++) targets.push(c); else for (let c = src.c1 - 1; c >= dst.c1; c--) targets.push(c);
+      targets.forEach((t, idx) => {
+        const k = idx + 1; const srcCol = right ? src.c1 + ((t - src.c1) % n) : src.c2 - ((src.c2 - t) % n); const base = sheet.cells[A(r, srcCol)];
+        let v;
+        if (anyFormula || !base) v = base ? (isFormula(base.v) ? shiftFormula(base.v, 0, t - srcCol) : base.v) : "";
+        else v = seriesValue(seq, k, right) ?? base.v;
+        patch[A(r, t)] = v === "" && !(base && base.s) ? null : { v, s: base && base.s ? { ...base.s } : undefined };
+      });
+    }
+  }
+  for (const k of Object.keys(patch)) if (patch[k] && patch[k].s === undefined) delete patch[k].s;
+  return patchCells(sheet, patch);
+}
+function fillDownBlanks(sheet, g) {
+  const patch = {}; let filled = 0;
+  for (let c = g.c1; c <= g.c2; c++) {
+    let last = null; let lastRow = -1;
+    for (let r = g.r1; r <= g.r2; r++) {
+      const cell = sheet.cells[A(r, c)];
+      if (cell && cell.v !== "" && cell.v !== undefined) { last = cell; lastRow = r; continue; }
+      if (last) { patch[A(r, c)] = { v: isFormula(last.v) ? shiftFormula(last.v, r - lastRow, 0) : last.v, s: last.s ? { ...last.s } : {} }; filled++; }
+    }
+  }
+  return { sheet: patchCells(sheet, patch), filled };
+}
+function trimCells(sheet, g) {
+  const patch = {}; let n = 0;
+  for (let r = g.r1; r <= g.r2; r++) for (let c = g.c1; c <= g.c2; c++) { const cell = sheet.cells[A(r, c)]; if (!cell || typeof cell.v !== "string" || isFormula(cell.v)) continue; const t = cell.v.trim().replace(/\s+/g, " "); if (t !== cell.v) { patch[A(r, c)] = { v: t }; n++; } }
+  return { sheet: patchCells(sheet, patch), n };
+}
+function splitColumn(sheet, g, c, delim) {
+  const patch = {}; let maxParts = 1;
+  for (let r = g.r1; r <= g.r2; r++) {
+    const cell = sheet.cells[A(r, c)]; if (!cell || typeof cell.v !== "string" || isFormula(cell.v)) continue;
+    const parts = cell.v.split(delim).map((x) => x.trim()); if (parts.length < 2) continue;
+    maxParts = Math.max(maxParts, parts.length);
+    parts.forEach((p, j) => { patch[A(r, c + j)] = { v: p }; });
+  }
+  return { sheet: patchCells(sheet, patch), parts: maxParts };
+}
+/* =====================================================================
+ * Section 5: presentational components (logo, grid, cells, charts, UI kit)
+ * ===================================================================== */
+const ROWHDR = 46; const COLHDR = 24; const DEFAULT_W = 100; const DEFAULT_H = 26;
+const TEXT_COLORS = {
+  muted: "text-slate-500 dark:text-slate-400", red: "text-rose-600 dark:text-rose-400", green: "text-emerald-700 dark:text-emerald-400",
+  amber: "text-amber-700 dark:text-amber-400", blue: "text-sky-700 dark:text-sky-400", purple: "text-violet-700 dark:text-violet-400", slate: "text-slate-900 dark:text-slate-100",
+};
+const FILLS = {
+  head: "bg-slate-100 dark:bg-slate-800", total: "bg-amber-50 dark:bg-[#2a2416]", input: "bg-sky-50 dark:bg-[#11263a]", gold: "bg-amber-100 dark:bg-[#3a2f15]",
+  green: "bg-emerald-50 dark:bg-[#0f2a22]", red: "bg-rose-50 dark:bg-[#33161d]", blue: "bg-sky-100 dark:bg-[#12304a]", slate: "bg-slate-200 dark:bg-slate-700",
+};
+const TEXT_SWATCH = [["", "Default", "bg-slate-900 dark:bg-slate-100"], ["muted", "Muted", "bg-slate-400"], ["red", "Red", "bg-rose-600"], ["green", "Green", "bg-emerald-600"], ["amber", "Gold", "bg-amber-600"], ["blue", "Blue", "bg-sky-600"], ["purple", "Purple", "bg-violet-600"]];
+const FILL_SWATCH = [["", "None", "bg-white dark:bg-slate-900"], ["gold", "Gold", "bg-amber-200"], ["green", "Green", "bg-emerald-200"], ["red", "Red", "bg-rose-200"], ["blue", "Blue", "bg-sky-200"], ["slate", "Slate", "bg-slate-300"], ["head", "Header", "bg-slate-100"], ["input", "Input", "bg-sky-50"]];
+const REF_COLORS = ["#2563eb", "#dc2626", "#7c3aed", "#059669", "#d97706", "#0891b2", "#db2777"];
+const XR_COLORS = { p1: "rgba(37,99,235,0.22)", p2: "rgba(37,99,235,0.09)", d1: "rgba(124,58,237,0.24)", d2: "rgba(124,58,237,0.1)", self: "rgba(217,160,40,0.25)" };
+const DIFF_COLORS = { add: "rgba(16,185,129,0.28)", edit: "rgba(234,179,8,0.32)", clear: "rgba(239,68,68,0.26)" };
+const statusTone = (t) => {
+  const s = String(t || "").toLowerCase();
+  if (/active|live|done|good|on track|paid|confirmed|open|yes|complete|won/.test(s)) return "bg-emerald-100 text-emerald-800 dark:bg-emerald-900/50 dark:text-emerald-300";
+  if (/review|pending|watch|hold|progress|draft|soon|risk/.test(s)) return "bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300";
+  if (/paused|closed|blocked|late|overdue|cancel|lost|no|fail|stop/.test(s)) return "bg-rose-100 text-rose-800 dark:bg-rose-900/40 dark:text-rose-300";
+  return "bg-slate-200 text-slate-700 dark:bg-slate-700 dark:text-slate-200";
+};
+
+/* ---------- logo ---------- */
+function HMEmblem({ size = 30 }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 40 40" aria-hidden="true">
+      <rect x="1" y="1" width="38" height="38" rx="9" fill="#1e293b" />
+      <rect x="1" y="1" width="38" height="38" rx="9" fill="none" stroke="#c39a3e" strokeWidth="1.5" />
+      <path d="M10 30V12h3.4v7.2h6.2V12H23v18h-3.4v-7.6h-6.2V30z" fill="#f8fafc" />
+      <path d="M24.5 30V12.6l3.6 6.1 3.6-6.1V30h-2.9v-9.4l-.7 1.2-.7-1.2V30z" fill="#e2c27d" />
+      <path d="M8 33.5h24" stroke="#c39a3e" strokeWidth="1.4" strokeLinecap="round" />
+    </svg>
+  );
+}
+function HMWordmark({ dark, compact }) {
+  return (
+    <div className="flex items-center gap-2 select-none">
+      <HMEmblem size={compact ? 26 : 30} />
+      <div className="leading-none">
+        <div className={"font-display font-extrabold tracking-tight " + (compact ? "text-[13px]" : "text-[15px]") + (dark ? " text-white" : " text-slate-900")}>Hospitality <span className="text-amber-600 dark:text-amber-400">Minds</span></div>
+        {!compact && <div className={"text-[9.5px] mt-0.5 tracking-wide " + (dark ? "text-slate-400" : "text-slate-500")}>Born for Hotels. Built for Their Growth.</div>}
+      </div>
+    </div>
+  );
+}
+function BrandLogo({ dark, customLogo, onUpload, compact }) {
+  const [failed, setFailed] = useState({ light: false, dark: false });
+  const inputRef = useRef(null);
+  const src = dark ? "https://hospitalityminds.com/img/logo-white.png" : "https://hospitalityminds.com/img/logo.png";
+  const key = dark ? "dark" : "light";
+  const pick = (e) => {
+    const f = e.target.files && e.target.files[0]; if (!f) return;
+    const rd = new FileReader(); rd.onload = () => onUpload(String(rd.result)); rd.readAsDataURL(f); e.target.value = "";
+  };
+  return (
+    <button type="button" onClick={() => inputRef.current && inputRef.current.click()} title="Hospitality Minds. Click to upload your own logo" className="shrink-0 rounded-md focus-visible:outline focus-visible:outline-2 focus-visible:outline-amber-500">
+      {customLogo ? <img src={customLogo} alt="Hospitality Minds" className={compact ? "h-7 max-w-[150px] object-contain" : "h-8 max-w-[170px] object-contain"} />
+        : !failed[key] ? <img src={src} alt="Hospitality Minds" className={compact ? "h-7" : "h-8"} onError={() => setFailed((f) => ({ ...f, [key]: true }))} />
+          : <HMWordmark dark={dark} compact={compact} />}
+      <input ref={inputRef} type="file" accept="image/*" className="hidden" onChange={pick} id="logo-upload" />
+    </button>
+  );
+}
+
+/* ---------- sparkline ---------- */
+function Sparkline({ data, kind, w = 110, h = 18, color = "#c39a3e" }) {
+  if (!data || data.length < 2) return <span className="text-[10px] text-slate-400">no data</span>;
+  const mn = Math.min(...data), mx = Math.max(...data); const span = mx - mn || 1;
+  if (kind === "bar") {
+    const bw = w / data.length;
+    return <svg width={w} height={h} className="block">{data.map((v, i) => { const bh = Math.max(1.5, ((v - Math.min(0, mn)) / (mx - Math.min(0, mn) || 1)) * (h - 2)); return <rect key={i} x={i * bw + 1} y={h - bh} width={Math.max(1, bw - 2)} height={bh} fill={color} opacity={0.85} rx="1" />; })}</svg>;
+  }
+  const pts = data.map((v, i) => [(i / (data.length - 1)) * (w - 4) + 2, h - 2 - ((v - mn) / span) * (h - 5)]);
+  const d = pts.map((p, i) => (i ? "L" : "M") + p[0].toFixed(1) + " " + p[1].toFixed(1)).join(" ");
+  const last = pts[pts.length - 1];
+  return (
+    <svg width={w} height={h} className="block">
+      <path d={d + ` L ${last[0]} ${h} L 2 ${h} Z`} fill={color} opacity="0.12" />
+      <path d={d} fill="none" stroke={color} strokeWidth="1.6" strokeLinejoin="round" strokeLinecap="round" />
+      <circle cx={last[0]} cy={last[1]} r="2.2" fill={color} />
+    </svg>
+  );
+}
+
+/* ---------- grid cell ---------- */
+const Cell = memo(function Cell(p) {
+  const { r, c, text, al, b, i, tc, fill, big, type, num, bool, spark, sparkKind, cfBg, cfBar, cfBarColor, selMask, active, hlColor, hlMask, xr, diff, tip, dd, handle, editor, stickyTop, stickyLeft, z, err, slider, api, w } = p;
+  const shadows = [];
+  if (hlColor) { if (hlMask & 2) shadows.push(`inset 0 2px 0 ${hlColor}`); if (hlMask & 4) shadows.push(`inset -2px 0 0 ${hlColor}`); if (hlMask & 8) shadows.push(`inset 0 -2px 0 ${hlColor}`); if (hlMask & 16) shadows.push(`inset 2px 0 0 ${hlColor}`); }
+  if (selMask && !active) { const sc = "#c39a3e"; if (selMask & 2) shadows.push(`inset 0 2px 0 ${sc}`); if (selMask & 4) shadows.push(`inset -2px 0 0 ${sc}`); if (selMask & 8) shadows.push(`inset 0 -2px 0 ${sc}`); if (selMask & 16) shadows.push(`inset 2px 0 0 ${sc}`); }
+  if (active) shadows.push("inset 0 0 0 2px #b7791f");
+  const layers = [];
+  if (diff) layers.push(DIFF_COLORS[diff]); else if (xr) layers.push(XR_COLORS[xr]);
+  if (selMask && !active) layers.push("rgba(195,154,62,0.12)");
+  if (cfBg) layers.push(cfBg);
+  const style = { boxShadow: shadows.join(",") || undefined };
+  if (layers.length) style.backgroundImage = layers.map((l) => `linear-gradient(${l},${l})`).join(",");
+  if (stickyTop !== null || stickyLeft !== null) { style.position = "sticky"; if (stickyTop !== null) style.top = stickyTop; if (stickyLeft !== null) style.left = stickyLeft; style.zIndex = z; }
+  if (editor) { style.overflow = "visible"; style.zIndex = 60; }
+  const align = al === "c" ? "justify-center text-center" : al === "r" ? "justify-end text-right" : al === "l" ? "justify-start text-left" : typeof num === "number" && !type ? "justify-end text-right" : "justify-start text-left";
+  const fillCls = fill && FILLS[fill] ? FILLS[fill] : "bg-white dark:bg-slate-900";
+  let content;
+  if (editor) content = editor;
+  else if (type === "checkbox") content = (
+    <span data-act="toggle" className={"inline-flex h-[15px] w-[15px] items-center justify-center rounded-[4px] border cursor-pointer " + (bool ? "bg-amber-600 border-amber-600 text-white" : "border-slate-400 bg-white dark:bg-slate-800 dark:border-slate-500")}>{bool && <Check size={11} strokeWidth={3} />}</span>
+  );
+  else if (type === "status" && text) content = <span className={"inline-flex items-center rounded-full px-2 py-[1px] text-[11px] font-semibold leading-4 " + statusTone(text)}>{text}</span>;
+  else if (type === "progress" && typeof num === "number") { const pc = Math.max(0, Math.min(1, Math.abs(num) > 1 ? num / 100 : num)); content = (<span className="flex w-full items-center gap-1.5"><span className="h-[7px] flex-1 overflow-hidden rounded-full bg-slate-200 dark:bg-slate-700"><span className="block h-full rounded-full bg-amber-500" style={{ width: (pc * 100).toFixed(1) + "%" }} /></span><span className="w-9 text-right text-[11px] tabular-nums text-slate-600 dark:text-slate-300">{(pc * 100).toFixed(0)}%</span></span>); }
+  else if (spark) content = <Sparkline data={spark} kind={sparkKind} w={Math.max(40, w - 14)} />;
+  else if (slider && typeof num === "number") content = (
+    <span className="flex w-full items-center gap-1.5">
+      <input type="range" aria-label={"Slider for " + A(r, c)} min={slider.min} max={slider.max} step={slider.step} value={num} onPointerDown={(e) => { e.stopPropagation(); api.sliderStart(r, c); }} onMouseDown={(e) => e.stopPropagation()} onChange={(e) => api.sliderChange(r, c, e.target.value)} className="hm-range min-w-0 flex-1" />
+      <span className="shrink-0 text-right text-[12px] font-semibold tabular-nums text-amber-700 dark:text-amber-300">{text}</span>
+    </span>
+  );
+  else content = <span className={"truncate " + (err ? "text-rose-600 dark:text-rose-400 font-semibold" : "")}>{text}</span>;
+  return (
+    <td data-r={r} data-c={c} title={tip || undefined} style={style}
+      className={"relative border-b border-r border-slate-200 dark:border-slate-700/80 px-1.5 text-[13px] leading-none whitespace-nowrap overflow-hidden select-none " + fillCls + " " + (tc && TEXT_COLORS[tc] ? TEXT_COLORS[tc] : "text-slate-800 dark:text-slate-100") + (b ? " font-semibold" : "") + (i ? " italic" : "") + (big ? " text-[16px] font-display font-bold" : "")}>
+      {cfBar ? <span className="pointer-events-none absolute inset-y-[4px] left-0 rounded-r-sm" style={{ width: (cfBar * 100).toFixed(1) + "%", background: cfBarColor }} /> : null}
+      <span className={"relative flex h-full items-center gap-1 " + align}>{content}{dd && !editor ? <span data-act="dd" className="ml-auto shrink-0 cursor-pointer rounded p-[1px] text-slate-400 hover:bg-slate-200 hover:text-slate-700 dark:hover:bg-slate-700"><ChevronDown size={12} /></span> : null}</span>
+      {handle ? <span data-act="fill" title="Drag to fill" className="absolute bottom-[-1px] right-[-1px] z-10 h-[8px] w-[8px] cursor-crosshair border border-white bg-amber-600 dark:border-slate-900" /> : null}
+    </td>
+  );
+});
+
+/* ---------- grid ---------- */
+const Grid = memo(function Grid({ sheet, comp, sel, editing, editor, hlMap, xrMap, cfMap, diffMap, hidden, api, gridRef, scrollRef, onKeyDown, fillPreview, dark }) {
+  const cols = sheet.cols; const rows = sheet.rows;
+  const colW = (c) => sheet.colW[c] || DEFAULT_W; const rowH = (r) => sheet.rowH[r] || DEFAULT_H;
+  const totalW = ROWHDR + Array.from({ length: cols }, (_, c) => colW(c)).reduce((a, b) => a + b, 0);
+  const g = { r1: Math.min(sel.ar, sel.fr), r2: Math.max(sel.ar, sel.fr), c1: Math.min(sel.ac, sel.fc), c2: Math.max(sel.ac, sel.fc) };
+  const fp = fillPreview;
+  const onDown = (e) => { const td = e.target.closest("td[data-r]"); if (!td) return; api.cellMouseDown(+td.dataset.r, +td.dataset.c, e); };
+  const onOver = (e) => { if (!(e.buttons & 1)) return; const td = e.target.closest("td[data-r]"); if (!td) return; api.cellMouseOver(+td.dataset.r, +td.dataset.c); };
+  const onDbl = (e) => { const td = e.target.closest("td[data-r]"); if (!td) return; api.cellDblClick(+td.dataset.r, +td.dataset.c); };
+  const onCtx = (e) => { const td = e.target.closest("td[data-r]"); if (!td) return; e.preventDefault(); api.cellContext(+td.dataset.r, +td.dataset.c, e); };
+  const onTouch = (e) => { const t = e.touches[0]; const el = document.elementFromPoint(t.clientX, t.clientY); const td = el && el.closest && el.closest("td[data-r]"); if (td) api.cellTouch(+td.dataset.r, +td.dataset.c); };
+  const fr = sheet.freezeRow; const fc = sheet.freezeCol;
+  const body = [];
+  for (let r = 0; r < rows; r++) {
+    if (hidden && hidden.has(r)) continue;
+    const tds = [];
+    const rowSel = r >= g.r1 && r <= g.r2;
+    tds.push(
+      <th key="h" data-row={r} onMouseDown={(e) => api.rowHeaderDown(r, e)} style={{ position: "sticky", left: 0, zIndex: fr && r === 0 ? 34 : 20, top: fr && r === 0 ? COLHDR : undefined }}
+        className={"relative border-b border-r border-slate-200 dark:border-slate-700 text-[11px] font-medium tabular-nums select-none " + (rowSel ? "bg-amber-100 text-amber-900 dark:bg-amber-900/40 dark:text-amber-200" : "bg-slate-50 text-slate-500 dark:bg-slate-950 dark:text-slate-400")}>
+        {r + 1}
+        <span onMouseDown={(e) => { e.stopPropagation(); api.rowResizeStart(r, e); }} className="absolute bottom-[-3px] left-0 right-0 z-10 h-[6px] cursor-row-resize" />
+      </th>
+    );
+    for (let c = 0; c < cols; c++) {
+      const addr = A(r, c); const cell = sheet.cells[addr]; const s = (cell && cell.s) || {};
+      const val = comp.values.get(addr); const v = val === undefined ? null : val;
+      const raw = cell ? cell.v : undefined;
+      let fmt = s.fmt; if (!fmt && typeof raw === "string" && /^=\s*(TODAY|DATE|NOW)\s*\(/i.test(raw)) fmt = "date";
+      const inSel = rowSel && c >= g.c1 && c <= g.c2;
+      let selMask = 0; if (inSel) selMask = 1 | (r === g.r1 ? 2 : 0) | (c === g.c2 ? 4 : 0) | (r === g.r2 ? 8 : 0) | (c === g.c1 ? 16 : 0);
+      const isActive = r === sel.ar && c === sel.ac;
+      let hl = hlMap && hlMap.get(addr);
+      if (fp && r >= fp.r1 && r <= fp.r2 && c >= fp.c1 && c <= fp.c2) hl = { color: "#64748b", mask: (r === fp.r1 ? 2 : 0) | (c === fp.c2 ? 4 : 0) | (r === fp.r2 ? 8 : 0) | (c === fp.c1 ? 16 : 0) };
+      const cf = cfMap && cfMap.get(addr); const df = diffMap && diffMap.get(addr);
+      const stickyTop = fr && r === 0 ? COLHDR : null; const stickyLeft = fc && c === 0 ? ROWHDR : null;
+      const type = s.type || (sheet.sliders && sheet.sliders[addr] ? "slider" : null);
+      const isEditing = editing && editing.r === r && editing.c === c;
+      tds.push(
+        <Cell key={c} r={r} c={c} w={colW(c)} api={api}
+          text={isSpark(v) ? "" : formatValue(v, fmt, s.dec)} al={s.al || null} b={!!s.b} i={!!s.i} tc={s.c || null} fill={s.bg || null} big={s.size === "lg"}
+          type={type === "slider" ? null : type} slider={type === "slider" ? sheet.sliders[addr] : null}
+          num={typeof v === "number" ? v : null} bool={v === true || (typeof v === "string" && v.toUpperCase() === "TRUE")}
+          spark={isSpark(v) ? v.spark : null} sparkKind={isSpark(v) ? v.kind : null}
+          cfBg={cf ? cf.bg || null : null} cfBar={cf ? cf.bar || 0 : 0} cfBarColor={cf ? cf.barColor || null : null}
+          selMask={selMask} active={isActive} hlColor={hl ? hl.color : null} hlMask={hl ? hl.mask : 0}
+          xr={xrMap ? xrMap.get(addr) || null : null} diff={df ? df.kind : null}
+          tip={df ? `${df.kind === "add" ? "Added" : df.kind === "clear" ? "Cleared" : "Edited"}\nBefore: ${df.before === "" ? "(blank)" : df.before}\nNow: ${df.after === "" ? "(blank)" : df.after}` : isErr(v) && v.msg ? v.err + " — " + v.msg : null}
+          dd={!!(sheet.validation && sheet.validation[addr])} handle={r === g.r2 && c === g.c2 && !editing}
+          editor={isEditing ? editor : null} err={isErr(v)}
+          stickyTop={stickyTop} stickyLeft={stickyLeft} z={stickyTop !== null && stickyLeft !== null ? 32 : stickyTop !== null ? 26 : 18} />
+      );
+    }
+    body.push(<tr key={r} style={{ height: rowH(r) }}>{tds}</tr>);
+  }
+  return (
+    <div ref={scrollRef} className="relative min-h-0 flex-1 overflow-auto bg-white dark:bg-slate-900 hm-scroll" onKeyDown={onKeyDown}>
+      <div ref={gridRef} tabIndex={0} className="outline-none" aria-label="Spreadsheet grid">
+        <table className="border-separate" style={{ borderSpacing: 0, tableLayout: "fixed", width: totalW }}>
+          <colgroup><col style={{ width: ROWHDR }} />{Array.from({ length: cols }, (_, c) => <col key={c} style={{ width: colW(c) }} />)}</colgroup>
+          <thead>
+            <tr style={{ height: COLHDR }}>
+              <th onMouseDown={() => api.selectAll()} style={{ position: "sticky", top: 0, left: 0, zIndex: 40 }} className="border-b border-r border-slate-200 bg-slate-100 dark:border-slate-700 dark:bg-slate-950" title="Select all" />
+              {Array.from({ length: cols }, (_, c) => {
+                const colSel = c >= g.c1 && c <= g.c2;
+                return (
+                  <th key={c} onMouseDown={(e) => api.colHeaderDown(c, e)} style={{ position: "sticky", top: 0, zIndex: fc && c === 0 ? 38 : 30, left: fc && c === 0 ? ROWHDR : undefined }}
+                    className={"relative border-b border-r border-slate-200 dark:border-slate-700 text-[11px] font-semibold select-none " + (colSel ? "bg-amber-100 text-amber-900 dark:bg-amber-900/40 dark:text-amber-200" : "bg-slate-50 text-slate-500 dark:bg-slate-950 dark:text-slate-400") + (sheet.filter && sheet.filter.c === c ? " underline decoration-amber-500 decoration-2" : "")}>
+                    {colName(c)}
+                    <span onMouseDown={(e) => { e.stopPropagation(); api.colResizeStart(c, e); }} onDoubleClick={(e) => { e.stopPropagation(); api.autoFit(c); }} className="absolute right-[-3px] top-0 z-10 h-full w-[6px] cursor-col-resize" title="Drag to resize, double-click to fit" />
+                  </th>
+                );
+              })}
+            </tr>
+          </thead>
+          <tbody onMouseDown={onDown} onMouseOver={onOver} onDoubleClick={onDbl} onContextMenu={onCtx} onTouchStart={onTouch}>{body}</tbody>
+        </table>
+        <div className="h-10" />
+      </div>
+    </div>
+  );
+});
+
+/* ---------- small UI kit ---------- */
+function IconBtn({ icon: Ic, label, onClick, active, disabled, children, className = "", kbd, tone }) {
+  return (
+    <button type="button" onClick={onClick} disabled={disabled} title={label + (kbd ? " (" + kbd + ")" : "")} aria-label={label} aria-pressed={active === undefined ? undefined : !!active}
+      className={"inline-flex h-8 shrink-0 items-center justify-center gap-1.5 rounded-md px-2 text-[12.5px] font-medium transition-colors disabled:opacity-40 focus-visible:outline focus-visible:outline-2 focus-visible:outline-amber-500 " +
+        (active ? "bg-amber-100 text-amber-900 ring-1 ring-amber-300 dark:bg-amber-500/20 dark:text-amber-200 dark:ring-amber-500/40" : tone === "gold" ? "bg-amber-600 text-white hover:bg-amber-700" : "text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-white") + " " + className}>
+      {Ic ? <Ic size={16} strokeWidth={2} /> : null}{children}
+    </button>
+  );
+}
+const Divider = () => <span className="mx-1 h-5 w-px shrink-0 bg-slate-200 dark:bg-slate-700" />;
+function Modal({ title, icon: Ic, onClose, children, width = "max-w-lg", footer }) {
+  useEffect(() => { const k = (e) => { if (e.key === "Escape") { e.stopPropagation(); onClose(); } }; window.addEventListener("keydown", k, true); return () => window.removeEventListener("keydown", k, true); }, [onClose]);
+  return (
+    <div className="fixed inset-0 z-[80] flex items-start justify-center bg-slate-950/40 px-4 pt-[9vh] backdrop-blur-[2px]" onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}>
+      <div role="dialog" aria-modal="true" aria-label={title} className={"w-full " + width + " overflow-hidden rounded-xl border border-slate-200 bg-white shadow-2xl dark:border-slate-700 dark:bg-slate-900"}>
+        <div className="flex items-center gap-2 border-b border-slate-200 px-4 py-3 dark:border-slate-700">
+          {Ic ? <Ic size={17} className="text-amber-600 dark:text-amber-400" /> : null}
+          <h2 className="font-display text-[15px] font-bold text-slate-900 dark:text-white">{title}</h2>
+          <button type="button" onClick={onClose} className="ml-auto rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800" aria-label="Close"><X size={16} /></button>
+        </div>
+        <div className="max-h-[70vh] overflow-auto px-4 py-4 text-[13px] text-slate-700 dark:text-slate-200">{children}</div>
+        {footer ? <div className="flex items-center justify-end gap-2 border-t border-slate-200 bg-slate-50 px-4 py-3 dark:border-slate-700 dark:bg-slate-950/50">{footer}</div> : null}
+      </div>
+    </div>
+  );
+}
+const Btn = ({ children, onClick, primary, danger, disabled, className = "", type = "button", title }) => (
+  <button type={type} onClick={onClick} disabled={disabled} title={title}
+    className={"inline-flex h-8 items-center justify-center gap-1.5 rounded-md px-3 text-[12.5px] font-semibold transition-colors disabled:opacity-40 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-amber-500 " +
+      (primary ? "bg-slate-900 text-white hover:bg-slate-800 dark:bg-amber-500 dark:text-slate-950 dark:hover:bg-amber-400" : danger ? "bg-rose-600 text-white hover:bg-rose-700" : "border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700") + " " + className}>
+    {children}
+  </button>
+);
+const Field = ({ label, children, hint }) => (<label className="block"><span className="mb-1 block text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">{label}</span>{children}{hint ? <span className="mt-1 block text-[11.5px] text-slate-500 dark:text-slate-400">{hint}</span> : null}</label>);
+const inputCls = "h-8 w-full rounded-md border border-slate-300 bg-white px-2 text-[13px] text-slate-900 outline-none focus:border-amber-500 focus:ring-2 focus:ring-amber-500/25 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100";
+const selectCls = inputCls + " pr-6";
+
+function Menu({ x, y, items, onClose }) {
+  const ref = useRef(null); const [pos, setPos] = useState({ x, y });
+  useEffect(() => {
+    const el = ref.current; if (el) { const r = el.getBoundingClientRect(); setPos({ x: Math.max(8, Math.min(x, window.innerWidth - r.width - 8)), y: Math.max(8, Math.min(y, window.innerHeight - r.height - 8)) }); }
+    const close = (e) => { if (ref.current && !ref.current.contains(e.target)) onClose(); };
+    const key = (e) => { if (e.key === "Escape") onClose(); };
+    window.addEventListener("mousedown", close, true); window.addEventListener("keydown", key, true); window.addEventListener("blur", onClose);
+    return () => { window.removeEventListener("mousedown", close, true); window.removeEventListener("keydown", key, true); window.removeEventListener("blur", onClose); };
+  }, [x, y, onClose]);
+  return (
+    <div ref={ref} role="menu" className="fixed z-[90] min-w-[230px] max-h-[80vh] overflow-auto rounded-lg border border-slate-200 bg-white py-1 shadow-xl dark:border-slate-700 dark:bg-slate-900" style={{ left: pos.x, top: pos.y }}>
+      {items.filter(Boolean).map((it, i) => it === "-" ? <div key={i} className="my-1 h-px bg-slate-200 dark:bg-slate-700" /> :
+        it.header ? <div key={i} className="px-3 pb-1 pt-2 text-[10.5px] font-semibold uppercase tracking-wider text-amber-700 dark:text-amber-400">{it.header}</div> :
+          <button key={i} type="button" role="menuitem" disabled={it.disabled} onClick={() => { onClose(); it.run(); }}
+            className="flex w-full items-center gap-2.5 px-3 py-[6px] text-left text-[13px] text-slate-700 hover:bg-amber-50 disabled:opacity-40 dark:text-slate-200 dark:hover:bg-slate-800">
+            {it.icon ? <it.icon size={14} className={it.accent ? "text-amber-600 dark:text-amber-400" : "text-slate-400"} /> : <span className="w-[14px]" />}
+            <span className="flex-1">{it.label}</span>{it.kbd ? <span className="text-[11px] text-slate-400">{it.kbd}</span> : null}
+          </button>)}
+    </div>
+  );
+}
+
+/* ---------- chart view ---------- */
+const CHART_PALETTE = ["#c39a3e", "#334155", "#0f766e", "#b45309", "#6366f1", "#be123c", "#0284c7"];
+function ChartView({ data, chart, dark, height = 220 }) {
+  if (!data || !data.rows.length || !data.series.length) return <div className="flex h-24 items-center justify-center text-[12px] text-slate-500">Select a range with labels and numbers.</div>;
+  const series = data.series.filter((s) => !chart.show || chart.show.includes(s.name));
+  const vis = series.length ? series : data.series.slice(0, 1);
+  const axis = dark ? "#94a3b8" : "#64748b"; const grid = dark ? "#1e293b" : "#eef2f6";
+  const fmt = (v, s) => (typeof v === "number" ? (s && s.fmt === "pct" ? formatValue(v, "pct") : s && s.fmt === "inr" ? fmtLakh(v) : Math.abs(v) >= 1e5 ? fmtLakh(v).replace("₹", "") : formatValue(v)) : v);
+  const tick = (v) => fmt(v, vis[0]);
+  const tt = { contentStyle: { background: dark ? "#0f172a" : "#fff", border: "1px solid " + (dark ? "#334155" : "#e2e8f0"), borderRadius: 8, fontSize: 12, color: dark ? "#e2e8f0" : "#0f172a" }, formatter: (v, n) => [fmt(v, data.series.find((s) => s.name === n)), n] };
+  const common = { data: data.rows, margin: { top: 8, right: 12, bottom: 4, left: 4 } };
+  const xa = <XAxis dataKey="label" tick={{ fill: axis, fontSize: 11 }} tickLine={false} axisLine={{ stroke: grid }} interval="preserveStartEnd" />;
+  const ya = <YAxis tick={{ fill: axis, fontSize: 11 }} tickLine={false} axisLine={false} tickFormatter={tick} width={58} />;
+  const cg = <CartesianGrid stroke={grid} vertical={false} />;
+  const leg = vis.length > 1 ? <Legend wrapperStyle={{ fontSize: 11, color: axis }} /> : null;
+  let el;
+  if (chart.type === "line") el = <LineChart {...common}>{cg}{xa}{ya}<Tooltip {...tt} />{leg}{vis.map((s, i) => <Line key={s.name} type="monotone" dataKey={s.name} stroke={CHART_PALETTE[i % 7]} strokeWidth={2.2} dot={{ r: 2.5 }} activeDot={{ r: 4 }} isAnimationActive={false} />)}</LineChart>;
+  else if (chart.type === "area") el = <AreaChart {...common}>{cg}{xa}{ya}<Tooltip {...tt} />{leg}{vis.map((s, i) => <Area key={s.name} type="monotone" dataKey={s.name} stroke={CHART_PALETTE[i % 7]} fill={CHART_PALETTE[i % 7]} fillOpacity={0.18} strokeWidth={2} isAnimationActive={false} />)}</AreaChart>;
+  else if (chart.type === "pie" || chart.type === "donut") { const s = vis[0]; const rows = data.rows.filter((r) => typeof r[s.name] === "number" && r[s.name] > 0); el = <PieChart><Tooltip {...tt} /><Legend wrapperStyle={{ fontSize: 11, color: axis }} /><Pie data={rows} dataKey={s.name} nameKey="label" innerRadius={chart.type === "donut" ? "52%" : 0} outerRadius="80%" paddingAngle={chart.type === "donut" ? 2 : 0} stroke={dark ? "#0f172a" : "#fff"} isAnimationActive={false}>{rows.map((_, i) => <PieCell key={i} fill={CHART_PALETTE[i % 7]} />)}</Pie></PieChart>; }
+  else if (chart.type === "scatter") { const sx = vis[0], sy = vis[1] || data.series.find((s) => s.name !== sx.name) || sx; const pts = data.rows.map((r) => ({ x: r[sx.name], y: r[sy.name], label: r.label })).filter((p) => typeof p.x === "number" && typeof p.y === "number"); el = <ScatterChart margin={common.margin}><CartesianGrid stroke={grid} /><XAxis type="number" dataKey="x" name={sx.name} tick={{ fill: axis, fontSize: 11 }} tickFormatter={(v) => fmt(v, sx)} /><YAxis type="number" dataKey="y" name={sy.name} tick={{ fill: axis, fontSize: 11 }} tickFormatter={(v) => fmt(v, sy)} width={58} /><ZAxis range={[60, 60]} /><Tooltip {...tt} formatter={(v, n) => [fmt(v, n === sx.name ? sx : sy), n]} /><Scatter data={pts} fill={CHART_PALETTE[0]} isAnimationActive={false} /></ScatterChart>; }
+  else el = <BarChart {...common}>{cg}{xa}{ya}<Tooltip {...tt} cursor={{ fill: dark ? "rgba(148,163,184,0.08)" : "rgba(15,23,42,0.04)" }} />{leg}{vis.map((s, i) => <Bar key={s.name} dataKey={s.name} fill={CHART_PALETTE[i % 7]} radius={[3, 3, 0, 0]} maxBarSize={38} isAnimationActive={false} />)}</BarChart>;
+  return <div style={{ height }} className="w-full"><ResponsiveContainer width="100%" height="100%">{el}</ResponsiveContainer></div>;
+}
+const CHART_TYPES = [["bar", "Bar", BarChart3], ["line", "Line", LineIcon], ["area", "Area", AreaIcon], ["pie", "Pie", PieIcon], ["donut", "Donut", CircleDot], ["scatter", "Scatter", ScatterIcon]];
+/* =====================================================================
+ * Section 6: palette, drawers, modals, X-Ray, Boss Mode
+ * ===================================================================== */
+
+/* ---------- dependency helpers ---------- */
+function dependentsOf(graph, sid, r, c, maxDepth) {
+  const out = new Map(); let frontier = [{ sid, r, c }];
+  for (let d = 1; d <= (maxDepth || 4) && frontier.length; d++) {
+    const next = [];
+    for (const [k, n] of graph) { if (out.has(k) || (n.sid === sid && n.r === r && n.c === c)) continue; if (frontier.some((f) => n.refs.some((rf) => refContains(rf, f.sid, f.r, f.c)))) { out.set(k, d); next.push(n); } }
+    frontier = next;
+  }
+  return out;
+}
+function precedentsOf(graph, sid, r, c, maxDepth) {
+  const out = new Map(); const ext = [];
+  let frontier = [keyOf(sid, r, c)];
+  for (let d = 1; d <= (maxDepth || 2) && frontier.length; d++) {
+    const next = [];
+    for (const k of frontier) {
+      const n = graph.get(k); if (!n) continue;
+      for (const rf of n.refs) {
+        if (d === 1) ext.push(rf);
+        const size = (rf.r2 - rf.r1 + 1) * (rf.c2 - rf.c1 + 1); if (size > 600) continue;
+        for (let rr = rf.r1; rr <= rf.r2; rr++) for (let cc = rf.c1; cc <= rf.c2; cc++) { const k2 = keyOf(rf.sid, rr, cc); if (!out.has(k2)) { out.set(k2, d); if (graph.has(k2)) next.push(k2); } }
+      }
+    }
+    frontier = next;
+  }
+  return { cells: out, direct: ext };
+}
+function parseTargetRef(wb, text, defaultSid) {
+  const t = String(text || "").trim().replace(/^=/, ""); if (!t) return null;
+  const nameKey = Object.keys(wb.names || {}).find((n) => n.toLowerCase() === t.toLowerCase());
+  if (nameKey) { const d = wb.names[nameKey]; const g = parseRangeA1(d.ref); return g ? { sid: d.sheet, addr: A(g.r1, g.c1) } : null; }
+  const m = /^(?:'((?:[^']|'')+)'|([A-Za-z_][\w.]*))!(.+)$/.exec(t);
+  if (m) { const nm = (m[1] || m[2]).replace(/''/g, "'"); const sh = wb.sheets.find((s) => s.name.toLowerCase() === nm.toLowerCase()); const p = parseA1(m[3]); return sh && p ? { sid: sh.id, addr: A(p.r, p.c) } : null; }
+  const p = parseA1(t); return p ? { sid: defaultSid, addr: A(p.r, p.c) } : null;
+}
+const refLabel = (wb, sid, addr, curSid) => { const sh = wb.sheets.find((s) => s.id === sid); return sid === curSid ? addr : quoteSheet(sh ? sh.name : "?") + "!" + addr; };
+function labelFor(wb, engine, sid, r, c) {
+  for (let cc = c - 1; cc >= Math.max(0, c - 3); cc--) { const v = engine.sheetValue(sid, r, cc); if (typeof v === "string" && v.trim()) return v; }
+  const h = engine.sheetValue(sid, 0, c); if (typeof h === "string" && h.trim() && r > 0) return h;
+  return null;
+}
+
+/* ---------- command palette ---------- */
+function CommandPalette({ onClose, onRun, customWords, setCustomWords, initialQuery }) {
+  const [q, setQ] = useState(initialQuery || ""); const [idx, setIdx] = useState(0);
+  const [adding, setAdding] = useState(false); const [word, setWord] = useState(""); const [target, setTarget] = useState("fn:SUM");
+  const inputRef = useRef(null);
+  useEffect(() => { setQ(initialQuery || ""); }, [initialQuery]);
+  useEffect(() => { const t = setTimeout(() => inputRef.current && inputRef.current.focus(), 10); return () => clearTimeout(t); }, [adding]);
+  const results = useMemo(() => searchActions(q, customWords), [q, customWords]);
+  useEffect(() => setIdx(0), [q]);
+  const run = (a) => { onClose(); setTimeout(() => onRun(a.id), 0); };
+  const key = (e) => {
+    if (e.key === "ArrowDown") { e.preventDefault(); setIdx((i) => Math.min(results.length - 1, i + 1)); }
+    else if (e.key === "ArrowUp") { e.preventDefault(); setIdx((i) => Math.max(0, i - 1)); }
+    else if (e.key === "Enter") { e.preventDefault(); if (results[idx]) run(results[idx].a); }
+    else if (e.key === "Escape") { e.preventDefault(); onClose(); }
+  };
+  const saveWord = () => { const w = word.trim(); if (!w) return; setCustomWords({ ...customWords, [w.toLowerCase()]: target }); setWord(""); setAdding(false); setQ(w); };
+  return (
+    <div className="fixed inset-0 z-[85] flex items-start justify-center bg-slate-950/40 px-3 pt-[10vh] backdrop-blur-[2px]" onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}>
+      <div role="dialog" aria-label="Command palette" className="w-full max-w-xl overflow-hidden rounded-xl border border-slate-200 bg-white shadow-2xl dark:border-slate-700 dark:bg-slate-900">
+        <div className="flex items-center gap-2 border-b border-slate-200 px-3 dark:border-slate-700">
+          <Search size={17} className="text-amber-600 dark:text-amber-400" />
+          <input ref={inputRef} id="palette-input" value={q} onChange={(e) => setQ(e.target.value)} onKeyDown={key} placeholder="Type in English or Hinglish: jodo, chart banao, goal seek, boss mode…" className="h-12 flex-1 bg-transparent text-[14.5px] text-slate-900 outline-none placeholder:text-slate-400 dark:text-white" />
+          <kbd className="rounded border border-slate-300 px-1.5 text-[10.5px] text-slate-500 dark:border-slate-600">Esc</kbd>
+        </div>
+        {!adding ? (
+          <div className="max-h-[52vh] overflow-auto py-1">
+            {results.length === 0 ? <div className="px-4 py-6 text-center text-[13px] text-slate-500">No match for "{q}". Add it as your own word below.</div> :
+              results.map((r, i) => (
+                <button key={r.a.id} type="button" onMouseEnter={() => setIdx(i)} onClick={() => run(r.a)} className={"flex w-full items-center gap-3 px-3 py-2 text-left " + (i === idx ? "bg-amber-50 dark:bg-slate-800" : "")}>
+                  <span className="w-[74px] shrink-0 text-[10.5px] font-semibold uppercase tracking-wider text-slate-400">{r.a.group}</span>
+                  <span className="flex-1 text-[13.5px] text-slate-800 dark:text-slate-100">{r.a.label}</span>
+                  {r.via ? <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[11px] text-amber-800 dark:bg-amber-500/15 dark:text-amber-300">“{r.via}”</span> : null}
+                  {i === idx ? <CornerDownLeft size={13} className="text-slate-400" /> : null}
+                </button>
+              ))}
+          </div>
+        ) : (
+          <div className="space-y-3 px-4 py-4">
+            <Field label="My word or phrase" hint="Any language. Example: bikri, kamai dikhao, maal ginti"><input className={inputCls} id="custom-word" value={word} onChange={(e) => setWord(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") saveWord(); if (e.key === "Escape") setAdding(false); }} autoFocus /></Field>
+            <Field label="Runs this action"><select className={selectCls} id="custom-word-action" value={target} onChange={(e) => setTarget(e.target.value)}>{ACTIONS.map((a) => <option key={a.id} value={a.id}>{a.group} · {a.label}</option>)}</select></Field>
+            {Object.keys(customWords).length ? (
+              <div><div className="mb-1 text-[11px] font-semibold uppercase tracking-wider text-slate-500">Saved words</div>
+                <div className="flex flex-wrap gap-1.5">{Object.entries(customWords).map(([w, id]) => <span key={w} className="inline-flex items-center gap-1 rounded-full bg-slate-100 px-2 py-0.5 text-[12px] dark:bg-slate-800">{w} → {ACTION_BY_ID[id] ? ACTION_BY_ID[id].label.split(" — ")[0] : id}<button type="button" aria-label={"Remove " + w} onClick={() => { const n = { ...customWords }; delete n[w]; setCustomWords(n); }} className="text-slate-400 hover:text-rose-600"><X size={12} /></button></span>)}</div>
+              </div>) : null}
+            <div className="flex justify-end gap-2"><Btn onClick={() => setAdding(false)}>Back</Btn><Btn primary onClick={saveWord} disabled={!word.trim()}>Save word</Btn></div>
+          </div>
+        )}
+        <div className="flex items-center gap-3 border-t border-slate-200 bg-slate-50 px-3 py-2 text-[11.5px] text-slate-500 dark:border-slate-700 dark:bg-slate-950/50">
+          <Languages size={13} /> English, Hinglish, हिंदी, मराठी
+          <button type="button" onClick={() => setAdding((a) => !a)} className="ml-auto inline-flex items-center gap-1 rounded-md px-2 py-1 font-semibold text-amber-700 hover:bg-amber-100 dark:text-amber-400 dark:hover:bg-slate-800"><Plus size={13} /> Add My Local Word</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* ---------- drawer shell ---------- */
+const DRAWER_TABS = [["copilot", "Copilot", Bot], ["pivot", "Pivot", Table2], ["charts", "Charts", BarChart3], ["whatif", "What-If", SlidersHorizontal], ["audit", "Audit", ShieldCheck], ["snapshots", "Snapshots", History]];
+function Drawer({ tab, setTab, onClose, children }) {
+  return (
+    <aside className="flex h-full w-full flex-col border-l border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900 md:w-[380px] md:min-w-[380px]" aria-label="Side panel">
+      <div className="flex items-center gap-0.5 overflow-x-auto border-b border-slate-200 px-1.5 py-1 dark:border-slate-800 hm-scroll">
+        {DRAWER_TABS.map(([id, label, Ic]) => (
+          <button key={id} type="button" onClick={() => setTab(id)} className={"inline-flex h-8 shrink-0 items-center gap-1 rounded-md px-2 text-[12px] font-semibold " + (tab === id ? "bg-slate-900 text-white dark:bg-amber-500 dark:text-slate-950" : "text-slate-500 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800")}><Ic size={14} />{label}</button>
+        ))}
+        <button type="button" onClick={onClose} className="ml-auto rounded p-1.5 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800" aria-label="Close panel"><X size={15} /></button>
+      </div>
+      <div className="min-h-0 flex-1 overflow-auto hm-scroll">{children}</div>
+    </aside>
+  );
+}
+const PanelHead = ({ title, sub, children }) => (<div className="border-b border-slate-100 px-4 py-3 dark:border-slate-800"><div className="flex items-center gap-2"><h3 className="font-display text-[14px] font-bold text-slate-900 dark:text-white">{title}</h3><div className="ml-auto flex gap-1.5">{children}</div></div>{sub ? <p className="mt-0.5 text-[12px] text-slate-500 dark:text-slate-400">{sub}</p> : null}</div>);
+
+/* ---------- copilot ---------- */
+async function askClaude(question, sheet, values, wb) {
+  const ur = usedRange(sheet); const lines = [];
+  if (ur) { lines.push(["#", ...Array.from({ length: Math.min(ur.c2, 19) + 1 }, (_, c) => colName(c))].join("\t")); for (let r = 0; r <= Math.min(ur.r2, 39); r++) { const row = [String(r + 1)]; for (let c = 0; c <= Math.min(ur.c2, 19); c++) { const v = values.get(A(r, c)); row.push(v === undefined || v === null || isSpark(v) ? "" : plainNumber(v)); } lines.push(row.join("\t")); } }
+  const names = Object.entries(wb.names || {}).map(([n, d]) => { const sh = wb.sheets.find((s) => s.id === d.sheet); return `${n} = ${sh ? quoteSheet(sh.name) : "?"}!${d.ref}`; }).join("; ");
+  const prompt = `You are the Copilot inside HM Sheets, a spreadsheet used by Hospitality Minds, an Indian hotel revenue-management firm. The user may write English, Hindi, Marathi or Hinglish. Answer in the same language style, in one or two short sentences. Use Indian number formatting with ₹ for money.\n\nActive sheet "${sheet.name}" (computed values; first column is the row number, first line gives column letters):\n${lines.join("\n")}\n\nNamed variables: ${names || "none"}.\nSupported functions: ${FUNC_NAMES.join(", ")}.\n\nReply with ONLY a JSON object, no prose around it: {"answer": "<short answer with the number>", "formula": "<one formula starting with = that computes the answer on this sheet using absolute A1 ranges such as $K$2:$K$11, or null>"}\n\nQuestion: ${question}`;
+  let sample = null;
+  try { sample = window.claude && typeof window.claude.use === "function" ? await window.claude.use("sample") : null; } catch (e) { sample = null; }
+  let text = null; let via = null;
+  if (sample) { const res = await sample(prompt, { modelTier: "default", cache: false }); text = res && res.text; via = "Claude"; }
+  else {
+    const ctl = new AbortController(); const timer = setTimeout(() => ctl.abort(), 12000);
+    try {
+      const r = await fetch("https://api.anthropic.com/v1/messages", { method: "POST", signal: ctl.signal, headers: { "content-type": "application/json" }, body: JSON.stringify({ model: "claude-sonnet-5-5", max_tokens: 700, messages: [{ role: "user", content: prompt }] }) });
+      if (r.ok) { const j = await r.json(); text = j && j.content && j.content[0] && j.content[0].text; via = "Claude API"; }
+    } finally { clearTimeout(timer); }
+  }
+  if (!text) return null;
+  const m = /\{[\s\S]*\}/.exec(text); let obj = null; try { obj = m ? JSON.parse(m[0]) : null; } catch (e) { obj = null; }
+  return obj ? { ...obj, via } : { answer: text.trim(), formula: null, via };
+}
+function CopilotPanel({ sheet, comp, engine, wb, activeAddr, onInsert, onRunAction, autoAsk, onAutoAsked }) {
+  const [msgs, setMsgs] = useState([{ who: "bot", kind: "text", text: "Namaste. Ask about this sheet in English or Hinglish, for example: \"Column K ka total nikalo jaha Status Active hai\"." }]);
+  const [q, setQ] = useState(""); const [busy, setBusy] = useState(false); const [mode, setMode] = useState("auto");
+  const endRef = useRef(null);
+  useEffect(() => { if (endRef.current) endRef.current.scrollIntoView({ block: "end" }); }, [msgs]);
+  const push = (m) => setMsgs((list) => [...list, m]);
+  const ask = async (text) => {
+    const question = (text || q).trim(); if (!question || busy) return; setQ(""); push({ who: "me", kind: "text", text: question });
+    if (/^(auto[- ]?)?insights?$|insight do|kya khaas/i.test(question)) { push({ who: "bot", kind: "insights", items: autoInsights(sheet, comp.values), via: "Local engine" }); return; }
+    const act = searchActions(question, {})[0];
+    const local = localCopilot(question, sheet, comp.values, engine);
+    if (mode !== "local") {
+      setBusy(true);
+      try {
+        const res = await askClaude(question, sheet, comp.values, wb);
+        if (res) {
+          let formula = typeof res.formula === "string" && isFormula(res.formula) ? res.formula : null; let value = null;
+          if (formula) { value = engine.evalFormulaText(formula, sheet.id); if (isErr(value)) formula = null; }
+          push({ who: "bot", kind: formula ? "formula" : "text", title: res.answer, text: res.answer, formula, value, display: formula ? formatValue(value, typeof value === "number" && Math.abs(value) > 1000 ? "inr" : undefined) : null, via: res.via });
+          setBusy(false); return;
+        }
+      } catch (e) { /* fall through to local engine */ }
+      setBusy(false);
+    }
+    if (local.kind === "formula") push({ who: "bot", ...local, via: "Local engine" });
+    else if (local.kind === "insights") push({ who: "bot", kind: "insights", items: local.items, via: "Local engine" });
+    else if (act && act.score > 0.9) push({ who: "bot", kind: "action", text: `That sounds like "${act.a.label}".`, action: act.a.id, via: "Local engine" });
+    else push({ who: "bot", kind: "text", text: (local.text ? local.text + " " : "") + "Try: \"Goa ka total net revenue\", \"average occupancy where Status Active\", \"sabse zyada RevPAR wali property\", \"kitne properties Review mein hai\".", via: "Local engine" });
+  };
+  useEffect(() => { if (autoAsk) { onAutoAsked && onAutoAsked(); ask(autoAsk); } }, [autoAsk]); // eslint-disable-line
+  const chips = ["Auto-Insights", "Column K ka total nikalo jaha Status Active hai", "Goa ka total net revenue", "Sabse zyada RevPAR wali property", "Average occupancy where Status is Active", "Kitne properties Review mein hai"];
+  return (
+    <div className="flex h-full flex-col">
+      <PanelHead title="Copilot" sub="Claude when available, local Hinglish engine as fallback.">
+        <select aria-label="Copilot engine" id="copilot-mode" value={mode} onChange={(e) => setMode(e.target.value)} className="h-7 rounded-md border border-slate-300 bg-white px-1.5 text-[11.5px] dark:border-slate-600 dark:bg-slate-800"><option value="auto">Claude + fallback</option><option value="local">Local only</option></select>
+      </PanelHead>
+      <div className="min-h-0 flex-1 space-y-3 overflow-auto px-3 py-3 hm-scroll">
+        {msgs.map((m, i) => m.who === "me" ? (
+          <div key={i} className="ml-8 rounded-lg rounded-br-sm bg-slate-900 px-3 py-2 text-[13px] text-white dark:bg-amber-500 dark:text-slate-950">{m.text}</div>
+        ) : (
+          <div key={i} className="mr-4 rounded-lg rounded-bl-sm border border-slate-200 bg-slate-50 px-3 py-2 text-[13px] text-slate-800 dark:border-slate-700 dark:bg-slate-800/60 dark:text-slate-100">
+            {m.kind === "formula" ? (<>
+              <div className="text-[12px] text-slate-500 dark:text-slate-400">{m.title}</div>
+              <div className="mt-0.5 font-display text-[19px] font-bold tabular-nums text-slate-900 dark:text-white">{m.display}</div>
+              <code className="mt-1.5 block break-all rounded bg-white px-2 py-1 font-mono text-[11.5px] text-sky-800 dark:bg-slate-900 dark:text-sky-300">{m.formula}</code>
+              <div className="mt-2 flex gap-1.5"><Btn onClick={() => onInsert(m.formula)}><ArrowDownToLine size={13} /> Insert at {activeAddr}</Btn><Btn onClick={() => { copyText(m.formula); }}><Copy size={13} /> Copy</Btn></div>
+            </>) : m.kind === "insights" ? (<>
+              <div className="mb-1 flex items-center gap-1.5 text-[12px] font-semibold text-amber-700 dark:text-amber-400"><Sparkles size={13} /> Auto-Insights · {sheet.name}</div>
+              <ul className="list-disc space-y-1 pl-4">{m.items.map((t, j) => <li key={j}>{t}</li>)}</ul>
+            </>) : m.kind === "action" ? (<>
+              <div>{m.text}</div><Btn className="mt-2" onClick={() => onRunAction(m.action)}><Zap size={13} /> Run it</Btn>
+            </>) : <div>{m.text}</div>}
+            {m.via ? <div className="mt-1.5 text-[10.5px] uppercase tracking-wider text-slate-400">{m.via}</div> : null}
+          </div>
+        ))}
+        {busy ? <div className="mr-4 animate-pulse rounded-lg border border-slate-200 px-3 py-2 text-[12.5px] text-slate-500 dark:border-slate-700">Asking Claude…</div> : null}
+        <div ref={endRef} />
+      </div>
+      <div className="border-t border-slate-200 p-3 dark:border-slate-800">
+        <div className="mb-2 flex flex-wrap gap-1.5">{chips.map((c) => <button key={c} type="button" onClick={() => ask(c)} className="rounded-full border border-slate-200 bg-white px-2 py-0.5 text-[11.5px] text-slate-600 hover:border-amber-400 hover:text-amber-800 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300">{c === "Auto-Insights" ? "✦ Auto-Insights" : c}</button>)}</div>
+        <form onSubmit={(e) => { e.preventDefault(); ask(); }} className="flex gap-2">
+          <input id="copilot-input" value={q} onChange={(e) => setQ(e.target.value)} placeholder="Poochiye… e.g. Mumbai ka total revenue" className={inputCls + " h-9"} />
+          <button type="submit" disabled={busy || !q.trim()} className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-md bg-amber-600 text-white hover:bg-amber-700 disabled:opacity-40" aria-label="Send"><Send size={15} /></button>
+        </form>
+      </div>
+    </div>
+  );
+}
+
+/* ---------- pivot ---------- */
+function PivotPanel({ sheet, comp, onInsertSheet }) {
+  const tbl = useMemo(() => sheetTable(sheet, comp.values), [sheet, comp]);
+  const fields = tbl ? tbl.colInfo.filter((c) => c.header) : [];
+  const textF = fields.filter((f) => !f.numeric); const numF = fields.filter((f) => f.numeric);
+  const [rowF, setRowF] = useState(null); const [colF, setColF] = useState(-1); const [valF, setValF] = useState(null); const [agg, setAgg] = useState("SUM");
+  const rf = rowF ?? (textF.find((f) => /city|region|segment|status/i.test(f.header)) || textF[0] || fields[0] || {}).c;
+  const vf = valF ?? (numF.find((f) => /net\s*rev/i.test(f.header)) || numF[0] || fields[0] || {}).c;
+  if (!tbl || !fields.length) return <div className="p-4 text-[13px] text-slate-500">Pivot needs a table with a header row. This sheet looks empty.</div>;
+  const pv = buildPivot(tbl, rf, colF, vf, agg); const vInfo = tbl.colInfo[vf] || {}; const vfmt = agg === "COUNT" ? undefined : vInfo.fmt === "inr" ? "lakh" : vInfo.fmt;
+  const insert = () => {
+    const cells = {}; const H = { b: 1, bg: "head" }; const fmt = agg === "COUNT" ? undefined : vInfo.fmt;
+    cells.A1 = { v: tbl.headers[rf] || "Rows", s: H };
+    pv.cols.forEach((ck, j) => { cells[A(0, j + 1)] = { v: colF === -1 ? `${agg} of ${tbl.headers[vf]}` : ck, s: H }; });
+    const totC = pv.cols.length + 1; if (colF !== -1) cells[A(0, totC)] = { v: "Total", s: H };
+    pv.rows.forEach((rk, i) => {
+      cells[A(i + 1, 0)] = { v: rk };
+      pv.matrix[i].forEach((v, j) => { if (v !== null) cells[A(i + 1, j + 1)] = { v: String(+v.toPrecision(12)), s: fmt ? { fmt } : undefined }; });
+      if (colF !== -1) cells[A(i + 1, totC)] = { v: `=SUM(${A(i + 1, 1)}:${A(i + 1, totC - 1)})`, s: { b: 1, ...(fmt ? { fmt } : {}) } };
+    });
+    const tr = pv.rows.length + 1; cells[A(tr, 0)] = { v: "Grand Total", s: { b: 1, bg: "total" } };
+    const lastC = colF !== -1 ? totC : pv.cols.length;
+    for (let j = 1; j <= lastC; j++) cells[A(tr, j)] = { v: agg === "SUM" || agg === "COUNT" ? `=SUM(${A(1, j)}:${A(tr - 1, j)})` : agg === "AVG" ? `=AVERAGE(${A(1, j)}:${A(tr - 1, j)})` : `=${agg}(${A(1, j)}:${A(tr - 1, j)})`, s: { b: 1, bg: "total", ...(fmt ? { fmt } : {}) } };
+    for (const k of Object.keys(cells)) if (!cells[k].s) delete cells[k].s;
+    onInsertSheet(`Pivot · ${tbl.headers[vf]} by ${tbl.headers[rf]}`.replace(/\s*\(.*?\)/g, "").slice(0, 40), cells);
+  };
+  return (
+    <div>
+      <PanelHead title="Pivot table" sub={`Source: ${sheet.name}, ${tbl.rows.length} rows (total rows left out).`} />
+      <div className="grid grid-cols-2 gap-3 px-4 py-3">
+        <Field label="Rows"><select id="pv-rows" className={selectCls} value={rf} onChange={(e) => setRowF(+e.target.value)}>{fields.map((f) => <option key={f.c} value={f.c}>{f.header}</option>)}</select></Field>
+        <Field label="Columns"><select id="pv-cols" className={selectCls} value={colF} onChange={(e) => setColF(+e.target.value)}><option value={-1}>(none)</option>{textF.map((f) => <option key={f.c} value={f.c}>{f.header}</option>)}</select></Field>
+        <Field label="Values"><select id="pv-vals" className={selectCls} value={vf} onChange={(e) => setValF(+e.target.value)}>{fields.map((f) => <option key={f.c} value={f.c}>{f.header}</option>)}</select></Field>
+        <Field label="Summarise by"><select id="pv-agg" className={selectCls} value={agg} onChange={(e) => setAgg(e.target.value)}>{["SUM", "COUNT", "AVG", "MIN", "MAX"].map((a) => <option key={a}>{a}</option>)}</select></Field>
+      </div>
+      <div className="mx-4 overflow-auto rounded-lg border border-slate-200 dark:border-slate-700 hm-scroll">
+        <table className="w-full text-[12px] tabular-nums">
+          <thead><tr className="bg-slate-100 dark:bg-slate-800">{[tbl.headers[rf], ...pv.cols, ...(colF !== -1 ? ["Total"] : [])].map((h, i) => <th key={i} className={"whitespace-nowrap px-2 py-1.5 font-semibold text-slate-700 dark:text-slate-200 " + (i ? "text-right" : "text-left")}>{i && colF === -1 ? `${agg} of ${tbl.headers[vf]}` : h}</th>)}</tr></thead>
+          <tbody>
+            {pv.rows.map((rk, i) => <tr key={rk} className="border-t border-slate-100 dark:border-slate-800"><td className="whitespace-nowrap px-2 py-1 text-slate-700 dark:text-slate-200">{rk}</td>{pv.matrix[i].map((v, j) => <td key={j} className="whitespace-nowrap px-2 py-1 text-right">{v === null ? "" : formatValue(v, vfmt, agg === "AVG" && !vfmt ? 2 : undefined)}</td>)}{colF !== -1 ? <td className="px-2 py-1 text-right font-semibold">{formatValue(pv.rowTotals[i], vfmt)}</td> : null}</tr>)}
+            <tr className="border-t-2 border-amber-300 bg-amber-50 font-semibold dark:border-amber-700 dark:bg-amber-900/20"><td className="px-2 py-1">Grand Total</td>{pv.colTotals.map((v, j) => <td key={j} className="px-2 py-1 text-right">{formatValue(v, vfmt, agg === "AVG" && !vfmt ? 2 : undefined)}</td>)}{colF !== -1 ? <td className="px-2 py-1 text-right">{formatValue(pv.grand, vfmt)}</td> : null}</tr>
+          </tbody>
+        </table>
+      </div>
+      <div className="px-4 py-3"><Btn primary onClick={insert}><FilePlus2 size={14} /> Insert as New Sheet</Btn></div>
+    </div>
+  );
+}
+
+/* ---------- charts ---------- */
+function ChartCard({ sheet, comp, chart, dark, onUpdate, onDelete, height }) {
+  const data = useMemo(() => chartData(sheet, comp.values, chart), [sheet, comp, chart]);
+  return (
+    <div className="rounded-lg border border-slate-200 bg-white p-2.5 dark:border-slate-700 dark:bg-slate-900">
+      <div className="mb-1 flex items-center gap-1">
+        <input aria-label="Chart title" value={chart.title || ""} onChange={(e) => onUpdate({ title: e.target.value })} className="min-w-0 flex-1 bg-transparent font-display text-[13px] font-bold text-slate-900 outline-none dark:text-white" />
+        {CHART_TYPES.map(([id, label, Ic]) => <button key={id} type="button" title={label} aria-label={label} onClick={() => onUpdate({ type: id })} className={"rounded p-1 " + (chart.type === id ? "bg-amber-100 text-amber-800 dark:bg-amber-500/20 dark:text-amber-300" : "text-slate-400 hover:text-slate-700 dark:hover:text-slate-200")}><Ic size={14} /></button>)}
+        <button type="button" onClick={onDelete} aria-label="Delete chart" className="rounded p-1 text-slate-400 hover:text-rose-600"><Trash2 size={14} /></button>
+      </div>
+      <ChartView data={data} chart={chart} dark={dark} height={height || 210} />
+      {data && data.series.length > 1 ? <div className="mt-1.5 flex flex-wrap gap-1">{data.series.map((s) => { const on = !chart.show || chart.show.includes(s.name); return <button key={s.name} type="button" onClick={() => { const cur = chart.show || data.series.map((x) => x.name); const next = on ? cur.filter((n) => n !== s.name) : [...cur, s.name]; onUpdate({ show: next.length ? next : [s.name] }); }} className={"rounded-full px-2 py-0.5 text-[11px] " + (on ? "bg-slate-900 text-white dark:bg-slate-200 dark:text-slate-900" : "bg-slate-100 text-slate-500 dark:bg-slate-800")}>{s.name}</button>; })}</div> : null}
+      <div className="mt-1 text-[10.5px] text-slate-400">Range {chart.range} · live</div>
+    </div>
+  );
+}
+function ChartsPanel({ sheet, comp, dark, selRange, onAdd, onUpdate, onDelete, dock, setDock }) {
+  return (
+    <div>
+      <PanelHead title="Charts" sub="Built from cell ranges. They redraw as values change.">
+        <IconBtn icon={dock === "bottom" ? PanelRight : PanelBottom} label={dock === "bottom" ? "Dock charts in side panel" : "Dock charts below grid"} onClick={() => setDock(dock === "bottom" ? "side" : "bottom")} />
+      </PanelHead>
+      <div className="space-y-3 p-3">
+        <Btn primary onClick={onAdd} className="w-full"><Plus size={14} /> Add chart from selection ({selRange})</Btn>
+        {(sheet.charts || []).length === 0 ? <p className="text-[12.5px] text-slate-500">No charts on this sheet. Select a block with labels in the first column and numbers beside them, then add a chart.</p> : null}
+        {dock !== "bottom" ? (sheet.charts || []).map((ch) => <ChartCard key={ch.id} sheet={sheet} comp={comp} chart={ch} dark={dark} onUpdate={(p) => onUpdate(ch.id, p)} onDelete={() => onDelete(ch.id)} />) : <p className="text-[12.5px] text-slate-500">Charts are docked below the grid.</p>}
+      </div>
+    </div>
+  );
+}
+
+/* ---------- what-if sliders ---------- */
+function WhatIfPanel({ wb, engine, graph, onSlideStart, onSlide, onRemove, onConvertActive, onJump, activeIsNumeric }) {
+  const list = [];
+  for (const sh of wb.sheets) for (const [addr, cfg] of Object.entries(sh.sliders || {})) { const p = parseA1(addr); list.push({ sh, addr, cfg, p }); }
+  return (
+    <div>
+      <PanelHead title="Live What-If Sliders" sub="Drag a slider. Every formula and chart that depends on it recalculates." />
+      <div className="space-y-3 p-3">
+        <Btn onClick={onConvertActive} disabled={!activeIsNumeric} className="w-full" title={activeIsNumeric ? "" : "Select a cell holding a typed number"}><SlidersHorizontal size={14} /> Convert selected cell to slider</Btn>
+        {!list.length ? <p className="text-[12.5px] text-slate-500">No sliders yet. Right-click a numeric cell and choose “Convert to Live Slider”.</p> : null}
+        {list.map(({ sh, addr, cfg, p }) => {
+          const v = engine.sheetValue(sh.id, p.r, p.c); const fmt = ((sh.cells[addr] || {}).s || {}).fmt;
+          const deps = [...dependentsOf(graph, sh.id, p.r, p.c, 6).entries()].map(([k, d]) => ({ n: graph.get(k), d })).filter((x) => x.n).sort((a, b) => a.d - b.d).slice(0, 6);
+          const label = labelFor(wb, engine, sh.id, p.r, p.c) || addr;
+          return (
+            <div key={sh.id + addr} className="rounded-lg border border-slate-200 p-3 dark:border-slate-700">
+              <div className="flex items-baseline gap-2">
+                <button type="button" onClick={() => onJump(sh.id, addr)} className="text-left text-[12.5px] font-semibold text-slate-800 hover:underline dark:text-slate-100">{label}</button>
+                <span className="text-[11px] text-slate-400">{sh.name}!{addr}</span>
+                <button type="button" onClick={() => onRemove(sh.id, addr)} className="ml-auto text-[11px] text-slate-400 hover:text-rose-600">Remove</button>
+              </div>
+              <div className="mt-1 font-display text-[22px] font-bold tabular-nums text-amber-700 dark:text-amber-400">{formatValue(v, fmt)}</div>
+              <input type="range" aria-label={"Slider " + label} className="hm-range w-full" min={cfg.min} max={cfg.max} step={cfg.step} value={typeof v === "number" ? v : cfg.min} onPointerDown={() => onSlideStart(sh.id, addr)} onChange={(e) => onSlide(sh.id, addr, e.target.value)} />
+              <div className="flex justify-between text-[10.5px] tabular-nums text-slate-400"><span>{formatValue(cfg.min, fmt)}</span><span>step {formatValue(cfg.step, fmt === "pct" ? "pct" : undefined)}</span><span>{formatValue(cfg.max, fmt)}</span></div>
+              {deps.length ? <div className="mt-2 space-y-1 border-t border-slate-100 pt-2 dark:border-slate-800">{deps.map(({ n }) => { const dv = engine.sheetValue(n.sid, n.r, n.c); const dsh = wb.sheets.find((s) => s.id === n.sid); const dfmt = ((dsh.cells[A(n.r, n.c)] || {}).s || {}).fmt; return <button key={n.sid + A(n.r, n.c)} type="button" onClick={() => onJump(n.sid, A(n.r, n.c))} className="flex w-full items-center gap-2 text-left text-[12px]"><span className="truncate text-slate-500 dark:text-slate-400">{labelFor(wb, engine, n.sid, n.r, n.c) || A(n.r, n.c)}</span><span className="ml-auto shrink-0 font-semibold tabular-nums text-violet-700 dark:text-violet-300">{isSpark(dv) ? "trend" : formatValue(dv, dfmt)}</span></button>; })}</div> : null}
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+/* ---------- audit ---------- */
+function AuditPanel({ issues, onJump, onFix, onRescan, ranAt }) {
+  const groups = {}; for (const it of issues) (groups[it.kind] = groups[it.kind] || []).push(it);
+  const order = ["error", "cycle", "hardcode", "inconsistent", "dupid", "outlier", "magic"];
+  const tone = { rose: "bg-rose-100 text-rose-800 dark:bg-rose-900/40 dark:text-rose-300", amber: "bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300", slate: "bg-slate-200 text-slate-700 dark:bg-slate-700 dark:text-slate-200" };
+  const high = issues.filter((x) => x.sev === "high").length;
+  return (
+    <div>
+      <PanelHead title="Smart Audit & Anomaly Guard" sub={`Scanned all sheets ${ranAt}. ${issues.length ? issues.length + " findings, " + high + " high priority." : "No findings."}`}><IconBtn icon={RotateCcw} label="Scan again" onClick={onRescan} /></PanelHead>
+      <div className="space-y-4 p-3">
+        <div className="grid grid-cols-2 gap-2 text-[11.5px]">
+          {["hardcode", "inconsistent", "dupid", "outlier"].map((k) => <div key={k} className="rounded-md border border-slate-200 px-2 py-1.5 dark:border-slate-700"><div className="font-display text-[18px] font-bold tabular-nums text-slate-900 dark:text-white">{(groups[k] || []).length}</div><div className="text-slate-500 dark:text-slate-400">{AUDIT_KINDS[k].label}</div></div>)}
+        </div>
+        {!issues.length ? <div className="flex items-center gap-2 rounded-lg bg-emerald-50 p-3 text-[13px] text-emerald-800 dark:bg-emerald-900/30 dark:text-emerald-300"><Check size={16} /> Clean. No hardcoded numbers, inconsistent formulas, duplicate IDs or outliers found.</div> : null}
+        {order.filter((k) => groups[k]).map((k) => (
+          <div key={k}>
+            <div className="mb-1.5 flex items-center gap-2"><span className={"rounded-full px-2 py-0.5 text-[11px] font-semibold " + tone[AUDIT_KINDS[k].tone]}>{groups[k].length}</span><span className="text-[12.5px] font-semibold text-slate-800 dark:text-slate-100">{AUDIT_KINDS[k].label}</span></div>
+            <div className="space-y-1.5">{groups[k].slice(0, 40).map((it, i) => (
+              <div key={i} className="rounded-md border border-slate-200 px-2.5 py-2 text-[12.5px] dark:border-slate-700">
+                <div className="flex items-center gap-2"><button type="button" onClick={() => onJump(it.sid, it.addr)} className="font-mono text-[12px] font-semibold text-sky-700 hover:underline dark:text-sky-400">{it.sheetName}!{it.addr}</button>
+                  {(it.kind === "hardcode" || it.kind === "inconsistent") ? <button type="button" onClick={() => onFix(it)} className="ml-auto inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-semibold text-amber-700 hover:bg-amber-50 dark:text-amber-400 dark:hover:bg-slate-800"><Wand2 size={12} /> Use row formula</button> : null}</div>
+                <div className="mt-0.5 text-slate-600 dark:text-slate-300">{it.msg}</div>
+              </div>))}</div>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+/* ---------- snapshots ---------- */
+function SnapshotsPanel({ wb, diffId, setDiffId, onSave, onRestore, onDelete, activeSheetId }) {
+  const [name, setName] = useState("");
+  const active = wb.sheets.find((s) => s.id === activeSheetId);
+  return (
+    <div>
+      <PanelHead title="Time-Travel Snapshots" sub="Save named checkpoints, compare with the live sheet, restore in one click." />
+      <div className="space-y-3 p-3">
+        <form onSubmit={(e) => { e.preventDefault(); onSave(name.trim() || "Checkpoint " + (wb.snapshots.length + 1)); setName(""); }} className="flex gap-2">
+          <input id="snapshot-name" className={inputCls} value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. Before Diwali rate change" />
+          <Btn primary type="submit"><Camera size={14} /> Save</Btn>
+        </form>
+        {diffId ? <div className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-md bg-slate-50 px-2.5 py-2 text-[11.5px] dark:bg-slate-800/60"><span className="font-semibold text-slate-700 dark:text-slate-200">Diff on</span><span className="inline-flex items-center gap-1"><span className="h-3 w-3 rounded-sm" style={{ background: DIFF_COLORS.add }} /> added</span><span className="inline-flex items-center gap-1"><span className="h-3 w-3 rounded-sm" style={{ background: DIFF_COLORS.edit }} /> edited</span><span className="inline-flex items-center gap-1"><span className="h-3 w-3 rounded-sm" style={{ background: DIFF_COLORS.clear }} /> cleared</span><span className="text-slate-500">Hover a cell for before/now.</span></div> : null}
+        {!wb.snapshots.length ? <p className="text-[12.5px] text-slate-500">No checkpoints yet. Save one before a big change, then edit freely.</p> : null}
+        {[...wb.snapshots].reverse().map((sn) => {
+          const snSheet = sn.sheets.find((s) => s.id === activeSheetId); const d = active && snSheet ? diffSheet(snSheet, active) : null;
+          const counts = { add: 0, edit: 0, clear: 0 }; if (d) for (const x of d.values()) counts[x.kind]++;
+          const on = diffId === sn.id;
+          return (
+            <div key={sn.id} className={"rounded-lg border p-2.5 " + (on ? "border-amber-400 bg-amber-50/60 dark:border-amber-600 dark:bg-amber-900/10" : "border-slate-200 dark:border-slate-700")}>
+              <div className="flex items-baseline gap-2"><span className="text-[13px] font-semibold text-slate-800 dark:text-slate-100">{sn.name}</span><span className="ml-auto text-[11px] text-slate-400">{new Date(sn.ts).toLocaleString("en-IN", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" })}</span></div>
+              <div className="mt-0.5 text-[11.5px] text-slate-500">{d ? (d.size ? `This sheet: ${counts.add} added, ${counts.edit} edited, ${counts.clear} cleared` : "This sheet matches the checkpoint") : "This sheet did not exist then"}</div>
+              <div className="mt-2 flex gap-1.5">
+                <Btn onClick={() => setDiffId(on ? null : sn.id)} className={on ? "!border-amber-500 !text-amber-800 dark:!text-amber-300" : ""}><GitCompare size={13} /> {on ? "Hide diff" : "Diff"}</Btn>
+                <Btn onClick={() => onRestore(sn.id)}><RotateCcw size={13} /> Restore</Btn>
+                <button type="button" onClick={() => onDelete(sn.id)} aria-label={"Delete " + sn.name} className="ml-auto rounded p-1.5 text-slate-400 hover:text-rose-600"><Trash2 size={14} /></button>
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+/* ---------- formula x-ray ---------- */
+function xraySteps(engine, sid, raw) {
+  const body = raw.slice(1); const ast = parseCached(body);
+  if (ast.type === "perr") return [{ text: body, value: ast.err }];
+  const nodes = [];
+  const walk = (n) => { if (!n) return; if (n.type === "bin") { walk(n.l); walk(n.r); } else if (n.type === "un" || n.type === "pct") walk(n.a); else if (n.type === "call") n.args.forEach(walk); if (["call", "bin", "un", "pct", "name", "ref", "range"].includes(n.type)) nodes.push(n); };
+  walk(ast);
+  const seen = new Set(); const out = [];
+  for (const n of nodes) { const text = body.slice(n.s, n.e).trim(); if (seen.has(text)) continue; seen.add(text); out.push({ text, value: engine.evalExpr(n, sid), kind: n.type }); }
+  return out.slice(-18);
+}
+const showVal = (v) => { if (isArr(v)) { const flatv = v.flat(); return `[${v.length}×${v[0].length}] ` + flatv.slice(0, 4).map((x) => formatValue(x)).join(", ") + (flatv.length > 4 ? ", …" : ""); } if (isSpark(v)) return `sparkline of ${v.spark.length} points`; if (typeof v === "string") return '"' + v + '"'; return formatValue(v); };
+function XRayPanel({ wb, engine, sid, addr, raw, prec, deps, graph, onJump, onClose }) {
+  const steps = useMemo(() => (isFormula(raw) ? xraySteps(engine, sid, raw) : []), [engine, sid, raw]);
+  const directDeps = [...deps.entries()].filter(([, d]) => d === 1).map(([k]) => graph.get(k)).filter(Boolean);
+  const ext = prec.direct.filter((rf) => rf.sid !== sid || rf.viaName);
+  return (
+    <div className="border-b border-slate-200 bg-slate-50/80 px-3 py-2 dark:border-slate-800 dark:bg-slate-950/60">
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11.5px]">
+        <span className="inline-flex items-center gap-1.5 font-semibold text-slate-700 dark:text-slate-200"><ScanEye size={14} className="text-amber-600" /> Formula X-Ray · {addr}</span>
+        <span className="inline-flex items-center gap-1"><span className="h-3 w-3 rounded-sm" style={{ background: XR_COLORS.p1 }} /> precedents (feeds this cell)</span>
+        <span className="inline-flex items-center gap-1"><span className="h-3 w-3 rounded-sm" style={{ background: XR_COLORS.d1 }} /> dependents (uses this cell)</span>
+        <span className="text-slate-500">Lighter shade = indirect</span>
+        <button type="button" onClick={onClose} className="ml-auto text-slate-400 hover:text-slate-700" aria-label="Close X-Ray"><X size={14} /></button>
+      </div>
+      <div className="mt-1.5 grid gap-2 md:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]">
+        <div className="max-h-[132px] overflow-auto rounded-md border border-slate-200 bg-white dark:border-slate-700 dark:bg-slate-900 hm-scroll">
+          {!isFormula(raw) ? <div className="px-2.5 py-2 text-[12px] text-slate-500">This cell holds a typed value. {deps.size ? `${deps.size} formula cells depend on it.` : "No formulas use it."}</div> :
+            <table className="w-full text-[12px]"><tbody>{steps.map((s, i) => <tr key={i} className="border-b border-slate-100 last:border-0 dark:border-slate-800"><td className="w-6 px-2 py-1 text-right tabular-nums text-slate-400">{i + 1}</td><td className="px-2 py-1 font-mono text-[11.5px] text-sky-800 dark:text-sky-300 break-all">{s.text}</td><td className={"whitespace-nowrap px-2 py-1 text-right font-semibold tabular-nums " + (isErr(s.value) ? "text-rose-600" : "text-slate-800 dark:text-slate-100")}>{showVal(s.value)}</td></tr>)}</tbody></table>}
+        </div>
+        <div className="max-h-[132px] space-y-1 overflow-auto text-[11.5px] hm-scroll">
+          {ext.length ? <div><span className="font-semibold text-blue-700 dark:text-blue-400">Inputs elsewhere: </span>{ext.map((rf, i) => <button key={i} type="button" onClick={() => onJump(rf.sid, A(rf.r1, rf.c1))} className="mr-1.5 font-mono text-sky-700 hover:underline dark:text-sky-400">{rf.viaName ? rf.viaName : refLabel(wb, rf.sid, rangeA1(rf), sid)}</button>)}</div> : null}
+          <div><span className="font-semibold text-violet-700 dark:text-violet-400">Used by: </span>{directDeps.length ? directDeps.slice(0, 14).map((n, i) => <button key={i} type="button" onClick={() => onJump(n.sid, A(n.r, n.c))} className="mr-1.5 font-mono text-violet-700 hover:underline dark:text-violet-300">{refLabel(wb, n.sid, A(n.r, n.c), sid)}</button>) : <span className="text-slate-500">no formulas</span>}{deps.size > directDeps.length ? <span className="text-slate-500"> +{deps.size - directDeps.length} indirect</span> : null}</div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* ---------- modals ---------- */
+function GoalSeekModal({ wb, sid, defaults, onApply, onClose }) {
+  const sh = wb.sheets.find((s) => s.id === sid);
+  const [setCellTxt, setSetCell] = useState(defaults.target || ""); const [toVal, setToVal] = useState(defaults.value || ""); const [chg, setChg] = useState(defaults.changing || "");
+  const [res, setRes] = useState(null);
+  const solve = () => {
+    const t = parseTargetRef(wb, setCellTxt, sid); const c = parseTargetRef(wb, chg, sid); const goal = parseLiteral(String(toVal).replace(/₹/g, ""));
+    if (!t) return setRes({ ok: false, message: "Set cell is not a valid address." });
+    if (!c) return setRes({ ok: false, message: "Changing cell is not a valid address or name." });
+    if (typeof goal !== "number") return setRes({ ok: false, message: "Target value must be a number. 85% and 2,50,000 both work." });
+    const tsh = wb.sheets.find((s) => s.id === t.sid); const csh = wb.sheets.find((s) => s.id === c.sid);
+    if (!tsh.cells[t.addr] || !isFormula(tsh.cells[t.addr].v)) return setRes({ ok: false, message: "Set cell must contain a formula." });
+    if (csh.cells[c.addr] && isFormula(csh.cells[c.addr].v)) return setRes({ ok: false, message: "Changing cell must hold a typed number, not a formula." });
+    const r = goalSeek(wb, t.sid, t.addr, goal, c.sid, c.addr); setRes({ ...r, t, c, goal });
+  };
+  const cfmt = res && res.c ? (((wb.sheets.find((s) => s.id === res.c.sid).cells[res.c.addr] || {}).s || {}).fmt) : undefined;
+  const tfmt = res && res.t ? (((wb.sheets.find((s) => s.id === res.t.sid).cells[res.t.addr] || {}).s || {}).fmt) : undefined;
+  return (
+    <Modal title="Goal Seek" icon={Target} onClose={onClose} footer={<><Btn onClick={onClose}>Cancel</Btn><Btn onClick={solve}><Calculator size={14} /> Solve</Btn><Btn primary disabled={!res || !res.ok} onClick={() => { onApply(res.c.sid, res.c.addr, res.x); onClose(); }}><Check size={14} /> Apply</Btn></>}>
+      <p className="mb-3 text-[12.5px] text-slate-500 dark:text-slate-400">Find the input that makes a formula hit your target. Solved with the secant method, with a bracketing bisection fallback.</p>
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+        <Field label="Set cell" hint="Formula cell"><input id="gs-set" className={inputCls} value={setCellTxt} onChange={(e) => setSetCell(e.target.value)} /></Field>
+        <Field label="To value"><input id="gs-to" className={inputCls} value={toVal} onChange={(e) => setToVal(e.target.value)} onKeyDown={(e) => e.key === "Enter" && solve()} autoFocus /></Field>
+        <Field label="By changing" hint="Cell or Named Variable"><input id="gs-chg" className={inputCls} value={chg} onChange={(e) => setChg(e.target.value)} /></Field>
+      </div>
+      <div className="mt-1 text-[11.5px] text-slate-500">On sheet {sh ? sh.name : ""}. Use 'Sheet Name'!B5 for other sheets.</div>
+      {res ? (res.ok ? (
+        <div className="mt-4 rounded-lg border border-emerald-200 bg-emerald-50 p-3 dark:border-emerald-800 dark:bg-emerald-900/20">
+          <div className="text-[12px] text-emerald-800 dark:text-emerald-300">Solved in {res.iterations} evaluations</div>
+          <div className="mt-1 text-[13px] text-slate-800 dark:text-slate-100">Set <b>{refLabel(wb, res.c.sid, res.c.addr, sid)}</b> to <b className="font-display text-[17px] tabular-nums">{formatValue(res.x, cfmt, cfmt === "pct" ? 2 : undefined)}</b></div>
+          <div className="text-[12px] text-slate-600 dark:text-slate-300">{refLabel(wb, res.t.sid, res.t.addr, sid)} becomes {formatValue(res.achieved, tfmt)}</div>
+          {cfmt === "pct" && (res.x > 1 || res.x < 0) ? <div className="mt-1 flex items-center gap-1 text-[12px] text-amber-700 dark:text-amber-400"><AlertTriangle size={13} /> This needs a rate outside 0 to 100%. The target may not be reachable in practice.</div> : null}
+        </div>) : <div className="mt-4 flex items-start gap-2 rounded-lg bg-rose-50 p-3 text-[12.5px] text-rose-800 dark:bg-rose-900/30 dark:text-rose-300"><AlertTriangle size={15} className="mt-0.5 shrink-0" />{res.message}</div>) : null}
+    </Modal>
+  );
+}
+function SliderModal({ addr, value, fmt, existing, onSave, onClose }) {
+  const isPct = fmt === "pct" || (typeof value === "number" && value > 0 && value <= 1);
+  const base = typeof value === "number" ? value : 0;
+  const d = existing || (isPct ? { min: 0, max: 1, step: 0.01 } : { min: Math.min(0, base), max: base === 0 ? 100 : +(Math.abs(base) * 2).toPrecision(3), step: base === 0 ? 1 : +(Math.pow(10, Math.floor(Math.log10(Math.abs(base) || 1)) - 1)).toPrecision(1) });
+  const [mn, setMn] = useState(String(d.min)); const [mx, setMx] = useState(String(d.max)); const [st, setSt] = useState(String(d.step));
+  const a = parseLiteral(mn), b = parseLiteral(mx), s = parseLiteral(st);
+  const ok = typeof a === "number" && typeof b === "number" && typeof s === "number" && b > a && s > 0;
+  return (
+    <Modal title={"Live slider · " + addr} icon={SlidersHorizontal} onClose={onClose} footer={<><Btn onClick={onClose}>Cancel</Btn><Btn primary disabled={!ok} onClick={() => { onSave({ min: a, max: b, step: s }); onClose(); }}><Check size={14} /> {existing ? "Update slider" : "Create slider"}</Btn></>}>
+      <p className="mb-3 text-[12.5px] text-slate-500 dark:text-slate-400">Current value {formatValue(base, fmt)}. {isPct ? "Percent values are fractions: 0.75 means 75%." : ""}</p>
+      <div className="grid grid-cols-3 gap-3">
+        <Field label="Min"><input id="sl-min" className={inputCls} value={mn} onChange={(e) => setMn(e.target.value)} autoFocus /></Field>
+        <Field label="Max"><input id="sl-max" className={inputCls} value={mx} onChange={(e) => setMx(e.target.value)} /></Field>
+        <Field label="Step"><input id="sl-step" className={inputCls} value={st} onChange={(e) => setSt(e.target.value)} /></Field>
+      </div>
+      {!ok ? <div className="mt-2 text-[12px] text-rose-600">Max must be above Min, and Step above 0.</div> : null}
+    </Modal>
+  );
+}
+function CFModal({ sheet, range, onAdd, onDelete, onClose }) {
+  const [type, setType] = useState("gt"); const [val, setVal] = useState(""); const [color, setColor] = useState("amber"); const [rng, setRng] = useState(range);
+  const needs = ["gt", "lt", "eq", "contains", "top", "bottom"].includes(type);
+  const types = [["gt", "Greater than"], ["lt", "Less than"], ["eq", "Equal to"], ["contains", "Text contains"], ["dup", "Duplicate values"], ["top", "Top N"], ["bottom", "Bottom N"], ["heat", "Heatmap (colour scale)"], ["bar", "In-cell data bars"]];
+  return (
+    <Modal title="Conditional formatting" icon={Highlighter} onClose={onClose} footer={<><Btn onClick={onClose}>Done</Btn><Btn primary disabled={!parseRangeA1(rng) || (needs && val === "")} onClick={() => { onAdd({ id: uid(), range: rangeA1(parseRangeA1(rng)), type, value: val, color }); setVal(""); }}><Plus size={14} /> Add rule</Btn></>}>
+      <div className="grid grid-cols-2 gap-3">
+        <Field label="Apply to"><input id="cf-range" className={inputCls} value={rng} onChange={(e) => setRng(e.target.value)} /></Field>
+        <Field label="Rule"><select id="cf-type" className={selectCls} value={type} onChange={(e) => setType(e.target.value)}>{types.map(([k, l]) => <option key={k} value={k}>{l}</option>)}</select></Field>
+        {needs ? <Field label={type === "top" || type === "bottom" ? "N" : "Value"} hint={type === "gt" || type === "lt" ? "For percent cells use 0.6 or 60%" : ""}><input id="cf-value" className={inputCls} value={val} onChange={(e) => setVal(e.target.value)} /></Field> : <div />}
+        <Field label="Colour"><div className="flex gap-1.5 pt-1">{Object.entries(CF_COLORS).map(([k, rgb]) => <button key={k} type="button" aria-label={k} onClick={() => setColor(k)} className={"h-6 w-6 rounded-full ring-offset-2 dark:ring-offset-slate-900 " + (color === k ? "ring-2 ring-slate-900 dark:ring-white" : "")} style={{ background: `rgb(${rgb.join(",")})` }} />)}</div></Field>
+      </div>
+      <div className="mt-4">
+        <div className="mb-1 text-[11px] font-semibold uppercase tracking-wider text-slate-500">Rules on this sheet</div>
+        {!(sheet.cf || []).length ? <div className="text-[12.5px] text-slate-500">None yet.</div> : (sheet.cf || []).map((r) => <div key={r.id} className="flex items-center gap-2 border-b border-slate-100 py-1.5 text-[12.5px] dark:border-slate-800"><span className="h-3 w-3 rounded-full" style={{ background: `rgb(${(CF_COLORS[r.color] || CF_COLORS.amber).join(",")})` }} /><span className="font-mono">{r.range}</span><span className="text-slate-500">{(types.find((t) => t[0] === r.type) || [0, r.type])[1]} {r.value}</span><button type="button" onClick={() => onDelete(r.id)} className="ml-auto text-slate-400 hover:text-rose-600" aria-label="Delete rule"><Trash2 size={13} /></button></div>)}
+      </div>
+    </Modal>
+  );
+}
+function FindModal({ wb, sid, onJump, onReplace, onClose }) {
+  const [find, setFind] = useState(""); const [rep, setRep] = useState(""); const [all, setAll] = useState(false); const [mc, setMc] = useState(false); const [idx, setIdx] = useState(0);
+  const matches = useMemo(() => {
+    if (!find) return []; const out = []; const f = mc ? find : find.toLowerCase();
+    for (const sh of wb.sheets) { if (!all && sh.id !== sid) continue; for (const [addr, cell] of Object.entries(sh.cells)) { const t = String(cell.v ?? ""); if ((mc ? t : t.toLowerCase()).includes(f)) out.push({ sid: sh.id, sheet: sh.name, addr, text: t }); } }
+    return out.sort((a, b) => (a.sid === b.sid ? (parseA1(a.addr).r - parseA1(b.addr).r) || (parseA1(a.addr).c - parseA1(b.addr).c) : 0));
+  }, [find, all, mc, wb, sid]);
+  const next = () => { if (!matches.length) return; const m = matches[idx % matches.length]; onJump(m.sid, m.addr); setIdx((i) => i + 1); };
+  return (
+    <Modal title="Find & Replace" icon={Replace} onClose={onClose} footer={<><Btn onClick={next} disabled={!matches.length}>Find next</Btn><Btn primary disabled={!matches.length} onClick={() => onReplace(find, rep, mc, all)}>Replace all ({matches.length})</Btn></>}>
+      <div className="grid grid-cols-2 gap-3">
+        <Field label="Find"><input id="find-text" className={inputCls} value={find} onChange={(e) => { setFind(e.target.value); setIdx(0); }} onKeyDown={(e) => e.key === "Enter" && next()} autoFocus /></Field>
+        <Field label="Replace with"><input id="replace-text" className={inputCls} value={rep} onChange={(e) => setRep(e.target.value)} /></Field>
+      </div>
+      <div className="mt-2 flex gap-4 text-[12.5px]"><label className="inline-flex items-center gap-1.5"><input type="checkbox" id="find-all" checked={all} onChange={(e) => setAll(e.target.checked)} /> All sheets</label><label className="inline-flex items-center gap-1.5"><input type="checkbox" id="find-case" checked={mc} onChange={(e) => setMc(e.target.checked)} /> Match case</label></div>
+      <div className="mt-3 max-h-48 overflow-auto rounded-md border border-slate-200 dark:border-slate-700 hm-scroll">{matches.slice(0, 200).map((m, i) => <button key={i} type="button" onClick={() => onJump(m.sid, m.addr)} className="flex w-full gap-2 border-b border-slate-100 px-2 py-1 text-left text-[12px] last:border-0 hover:bg-amber-50 dark:border-slate-800 dark:hover:bg-slate-800"><span className="w-28 shrink-0 truncate font-mono text-sky-700 dark:text-sky-400">{all ? m.sheet + "!" : ""}{m.addr}</span><span className="truncate">{m.text}</span></button>)}{find && !matches.length ? <div className="p-2 text-[12px] text-slate-500">No matches.</div> : null}</div>
+    </Modal>
+  );
+}
+function ValidationModal({ range, current, onSave, onClear, onClose }) {
+  const [opts, setOpts] = useState(current ? current.join(", ") : "Active, Review, Paused");
+  const list = opts.split(",").map((s) => s.trim()).filter(Boolean);
+  return (
+    <Modal title={"Dropdown list · " + range} icon={ListFilter} onClose={onClose} footer={<><Btn onClick={onClear}>Remove dropdown</Btn><Btn primary disabled={!list.length} onClick={() => { onSave(list); onClose(); }}>Apply</Btn></>}>
+      <Field label="Options, comma separated"><input id="dv-options" className={inputCls} value={opts} onChange={(e) => setOpts(e.target.value)} autoFocus /></Field>
+      <div className="mt-2 flex flex-wrap gap-1.5">{list.map((o) => <span key={o} className={"rounded-full px-2 py-0.5 text-[11.5px] font-semibold " + statusTone(o)}>{o}</span>)}</div>
+    </Modal>
+  );
+}
+function SplitModal({ sample, onApply, onClose }) {
+  const [d, setD] = useState(","); const [custom, setCustom] = useState("");
+  const delim = d === "custom" ? custom : d;
+  const parts = sample && delim ? String(sample).split(delim).map((x) => x.trim()) : [];
+  return (
+    <Modal title="Split column" icon={Split} onClose={onClose} footer={<><Btn onClick={onClose}>Cancel</Btn><Btn primary disabled={!delim} onClick={() => { onApply(delim); onClose(); }}>Split</Btn></>}>
+      <Field label="Split on"><div className="flex flex-wrap gap-1.5">{[[",", "Comma"], [" ", "Space"], ["-", "Dash"], ["/", "Slash"], ["|", "Pipe"], ["custom", "Custom"]].map(([k, l]) => <button key={k} type="button" onClick={() => setD(k)} className={"rounded-md border px-2.5 py-1 text-[12px] " + (d === k ? "border-amber-500 bg-amber-50 text-amber-900 dark:bg-amber-500/15 dark:text-amber-200" : "border-slate-300 dark:border-slate-600")}>{l}</button>)}</div></Field>
+      {d === "custom" ? <div className="mt-2"><input id="split-custom" className={inputCls} value={custom} onChange={(e) => setCustom(e.target.value)} placeholder="Delimiter" /></div> : null}
+      <div className="mt-3 text-[12px] text-slate-500">Preview of first cell: {parts.length ? parts.map((p, i) => <span key={i} className="mr-1 rounded bg-slate-100 px-1.5 py-0.5 text-slate-800 dark:bg-slate-800 dark:text-slate-100">{p || "(blank)"}</span>) : "—"}</div>
+      <div className="mt-2 text-[12px] text-amber-700 dark:text-amber-400">Parts are written into the columns to the right and overwrite what is there.</div>
+    </Modal>
+  );
+}
+function WhatsAppModal({ text, onClose, onCopy }) {
+  const html = text.split("\n").map((l) => l.replace(/[&<>]/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[ch])).replace(/\*(.+?)\*/g, "<b>$1</b>").replace(/_(.+?)_/g, "<i>$1</i>")).join("<br/>");
+  return (
+    <Modal title="WhatsApp management summary" icon={MessageCircle} onClose={onClose} footer={<><Btn onClick={onClose}>Close</Btn><Btn primary onClick={onCopy}><Copy size={14} /> Copy for WhatsApp</Btn></>}>
+      {!text ? <p className="text-[13px] text-slate-500">No revenue column found. The summary needs a sheet with a Revenue column (and ideally Occupancy, ARR and Property).</p> : (
+        <div className="grid gap-3 sm:grid-cols-2">
+          <div className="rounded-xl bg-[#e5ddd5] p-3 dark:bg-[#0b141a]"><div className="ml-auto max-w-[92%] rounded-lg rounded-tr-sm bg-[#d9fdd3] px-3 py-2 text-[13px] leading-snug text-slate-900 shadow-sm dark:bg-[#005c4b] dark:text-[#e9edef]" dangerouslySetInnerHTML={{ __html: html }} /></div>
+          <textarea id="wa-text" readOnly value={text} className="h-full min-h-[220px] w-full rounded-md border border-slate-300 bg-slate-50 p-2 font-mono text-[11.5px] dark:border-slate-600 dark:bg-slate-800" onFocus={(e) => e.target.select()} />
+        </div>)}
+    </Modal>
+  );
+}
+function ConfirmModal({ title, body, confirm, danger, onConfirm, onClose }) {
+  return <Modal title={title} icon={AlertTriangle} onClose={onClose} footer={<><Btn onClick={onClose}>Cancel</Btn><Btn danger={danger} primary={!danger} onClick={() => { onConfirm(); onClose(); }}>{confirm}</Btn></>}><p>{body}</p></Modal>;
+}
+function NameModal({ addr, current, onSave, onRemove, onClose, existing }) {
+  const [n, setN] = useState(current || "");
+  const valid = /^[A-Za-z_][A-Za-z0-9_]*$/.test(n) && !/^[A-Za-z]{1,3}\d+$/.test(n) && !FUNCS[n.toUpperCase()] && !/^(TRUE|FALSE)$/i.test(n);
+  const taken = n && existing.some((x) => x.toLowerCase() === n.toLowerCase() && x !== current);
+  return (
+    <Modal title={"Named Variable · " + addr} icon={Tag} onClose={onClose} footer={<>{current ? <Btn onClick={() => { onRemove(); onClose(); }}>Remove name</Btn> : null}<Btn primary disabled={!valid || taken} onClick={() => { onSave(n); onClose(); }}>Save</Btn></>}>
+      <Field label="Name" hint="Letters, digits and underscores. Use it in any formula, e.g. =J2*OTACommission"><input id="name-input" className={inputCls} value={n} onChange={(e) => setN(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter" && valid && !taken) { onSave(n); onClose(); } }} autoFocus /></Field>
+      {n && !valid ? <div className="mt-2 text-[12px] text-rose-600">Not a valid name. It cannot look like a cell address or a function.</div> : null}
+      {taken ? <div className="mt-2 text-[12px] text-rose-600">That name is already used.</div> : null}
+    </Modal>
+  );
+}
+
+/* ---------- boss / present mode ---------- */
+function PresentCell({ v, s, raw }) {
+  let fmt = s.fmt; if (!fmt && typeof raw === "string" && /^=\s*(TODAY|DATE|NOW)\s*\(/i.test(raw)) fmt = "date";
+  if (isSpark(v)) return <Sparkline data={v.spark} kind={v.kind} w={96} h={18} />;
+  if (s.type === "checkbox") return v === true ? <Check size={15} className="mx-auto text-emerald-600" /> : <span className="text-slate-300">–</span>;
+  if (s.type === "status" && v) return <span className={"rounded-full px-2 py-[1px] text-[11px] font-semibold " + statusTone(v)}>{toStr(v)}</span>;
+  if (s.type === "progress" && typeof v === "number") { const pc = Math.max(0, Math.min(1, Math.abs(v) > 1 ? v / 100 : v)); return <span className="flex items-center gap-1.5"><span className="h-1.5 w-16 overflow-hidden rounded-full bg-slate-200 dark:bg-slate-700"><span className="block h-full bg-amber-500" style={{ width: pc * 100 + "%" }} /></span><span className="text-[11px]">{(pc * 100).toFixed(0)}%</span></span>; }
+  return formatValue(v, fmt, s.dec);
+}
+function PresentMode({ wb, engine, dark, customLogo, onExit, onExportHtml, startSheet }) {
+  const [sid, setSid] = useState(startSheet);
+  const ref = useRef(null);
+  const sheet = wb.sheets.find((s) => s.id === sid) || wb.sheets[0];
+  const comp = useMemo(() => engine.computeSheet(sheet.id), [engine, sheet.id]);
+  const kpi = useMemo(() => extractKPIs({ ...wb, activeSheet: sheet.id }, engine), [wb, engine, sheet.id]);
+  useEffect(() => { const k = (e) => { if (e.key === "Escape") onExit(); }; window.addEventListener("keydown", k); return () => window.removeEventListener("keydown", k); }, [onExit]);
+  let r2 = -1, c2 = -1; for (const [addr, v] of comp.values) { if (v === null || v === "") continue; const p = parseA1(addr); r2 = Math.max(r2, p.r); c2 = Math.max(c2, p.c); }
+  const rows = []; for (let r = 0; r <= r2; r++) rows.push(r);
+  const isHeadRow = (r) => { let n = 0, h = 0; for (let c = 0; c <= c2; c++) { const s = (sheet.cells[A(r, c)] || {}).s || {}; if (comp.values.get(A(r, c)) !== undefined && comp.values.get(A(r, c)) !== null) { n++; if (s.bg === "head") h++; } } return n > 0 && h / n > 0.5; };
+  const today = longDate(new Date());
+  const cards = kpi ? [
+    ["Total " + kpi.revLabel, fmtLakh(kpi.total), formatValue(kpi.total, "inr")],
+    kpi.avgOcc !== null ? [kpi.occLabel.replace(" (room-weighted)", ""), formatValue(kpi.avgOcc, "pct", 1), "room-weighted"] : null,
+    kpi.avgArr !== null ? ["Avg ARR", formatValue(kpi.avgArr, "inr", 0), "per occupied room"] : null,
+    kpi.revpar !== null ? ["RevPAR", formatValue(kpi.revpar, "inr", 0), "ARR × Occupancy"] : null,
+    ["Top Property", kpi.top, fmtLakh(kpi.topValue)],
+  ].filter(Boolean) : [];
+  return (
+    <div className="fixed inset-0 z-[95] overflow-auto bg-white text-slate-900 dark:bg-slate-950 dark:text-slate-100 hm-scroll" role="dialog" aria-label="Boss mode presentation">
+      <div className="no-print sticky top-0 z-10 flex items-center gap-2 border-b border-slate-200 bg-white/95 px-4 py-2 backdrop-blur dark:border-slate-800 dark:bg-slate-950/95" style={{ paddingLeft: "max(16px, env(safe-area-inset-left, 0px))", paddingRight: "max(16px, env(safe-area-inset-right, 0px))" }}>
+        <Presentation size={16} className="text-amber-600" /><span className="text-[12.5px] font-semibold">Boss Mode</span>
+        <div className="ml-3 flex gap-1 overflow-x-auto">{wb.sheets.map((s) => <button key={s.id} type="button" onClick={() => setSid(s.id)} className={"shrink-0 rounded-full px-2.5 py-1 text-[12px] font-semibold " + (s.id === sheet.id ? "bg-slate-900 text-white dark:bg-amber-500 dark:text-slate-950" : "text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800")}>{s.name}</button>)}</div>
+        <div className="ml-auto flex gap-2"><Btn onClick={() => onExportHtml(ref.current)}><Download size={14} /> Report (.html)</Btn><Btn primary onClick={onExit}><X size={14} /> Exit <kbd className="ml-1 text-[10px] opacity-70">Esc</kbd></Btn></div>
+      </div>
+      <div ref={ref} className="hm-report mx-auto max-w-6xl py-8" style={{ paddingLeft: "max(16px, env(safe-area-inset-left, 0px))", paddingRight: "max(16px, env(safe-area-inset-right, 0px))" }}>
+        <header className="flex flex-wrap items-end gap-4 border-b-2 border-amber-500 pb-5">
+          <div>{customLogo ? <img src={customLogo} alt="Hospitality Minds" className="h-12 max-w-[220px] object-contain" /> : <HMWordmarkLarge dark={dark} />}</div>
+          <div className="ml-auto text-right">
+            <div className="text-[11px] font-semibold uppercase tracking-[0.18em] text-amber-700 dark:text-amber-400">Executive Report</div>
+            <h1 className="font-display text-[24px] font-extrabold leading-tight tracking-tight" style={{ textWrap: "balance" }}>{wb.title}</h1>
+            <div className="text-[12.5px] text-slate-500 dark:text-slate-400">{sheet.name} · {today}</div>
+          </div>
+        </header>
+        {cards.length ? <section className="mt-6 grid grid-cols-2 gap-3 md:grid-cols-5">{cards.map(([l, v, sub], i) => <div key={i} className="min-w-0 rounded-lg border border-slate-200 p-3 dark:border-slate-800"><div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">{l}</div><div className={"mt-1 font-display font-extrabold tabular-nums text-slate-900 dark:text-white " + (i === cards.length - 1 ? "text-[15px] leading-snug" : "text-[22px]")}>{v}</div><div className="text-[11.5px] text-slate-500">{sub}</div></div>)}</section> : null}
+        {(sheet.charts || []).length ? <section className="mt-6 grid gap-4 md:grid-cols-2">{sheet.charts.map((ch) => { const data = chartData(sheet, comp.values, ch); return <div key={ch.id} className="rounded-lg border border-slate-200 p-3 dark:border-slate-800"><div className="mb-1 font-display text-[14px] font-bold">{ch.title}</div><ChartView data={data} chart={ch} dark={dark} height={240} /></div>; })}</section> : null}
+        <section className="mt-6 overflow-x-auto hm-scroll">
+          {r2 < 0 ? <p className="text-slate-500">This sheet is empty.</p> :
+            <table className="w-full border-collapse text-[12.5px] tabular-nums">
+              <tbody>{rows.map((r) => { const head = isHeadRow(r); let anyV = false; for (let c = 0; c <= c2; c++) { const v = comp.values.get(A(r, c)); if (v !== undefined && v !== null && v !== "") anyV = true; } if (!anyV) return <tr key={r}><td className="h-3" colSpan={c2 + 1} /></tr>;
+                return <tr key={r} className={head ? "border-b-2 border-slate-300 dark:border-slate-700" : "border-b border-slate-100 dark:border-slate-800/70"}>{Array.from({ length: c2 + 1 }, (_, c) => { const cell = sheet.cells[A(r, c)]; const s = (cell && cell.s) || {}; const v = comp.values.get(A(r, c)) ?? null; const isNum = typeof v === "number" && !s.type; return <td key={c} className={"whitespace-nowrap px-2.5 py-1.5 " + (head ? "text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400 " : "") + (s.b && !head ? "font-semibold " : "") + (s.bg === "total" ? "bg-amber-50 dark:bg-amber-900/20 " : "") + (s.size === "lg" ? "font-display text-[17px] font-bold " : "") + (isNum || s.al === "r" ? "text-right" : s.al === "c" || s.type === "checkbox" ? "text-center" : "text-left")}><PresentCell v={v} s={s} raw={cell && cell.v} /></td>; })}</tr>; })}</tbody>
+            </table>}
+        </section>
+        <footer className="mt-8 flex items-center gap-3 border-t border-slate-200 pt-3 text-[11.5px] text-slate-500 dark:border-slate-800"><HMEmblem size={18} /> Hospitality Minds · Born for Hotels. Built for Their Growth.<span className="ml-auto">Prepared with HM Sheets · Confidential</span></footer>
+      </div>
+    </div>
+  );
+}
+function HMWordmarkLarge({ dark }) {
+  return (<div className="flex items-center gap-3"><HMEmblem size={46} /><div><div className={"font-display text-[22px] font-extrabold leading-none tracking-tight " + (dark ? "text-white" : "text-slate-900")}>Hospitality <span className="text-amber-600 dark:text-amber-400">Minds</span></div><div className="mt-1 text-[12px] text-slate-500 dark:text-slate-400">Born for Hotels. Built for Their Growth.</div></div></div>);
+}
+/* =====================================================================
+ * Section 7: the App — state, history, interactions, layout
+ * ===================================================================== */
+const STORE_KEY = "hmsheets.workbook.v2";
+function fallbackCopy(text) {
+  try { const ta = document.createElement("textarea"); ta.value = text; ta.setAttribute("readonly", ""); ta.style.position = "fixed"; ta.style.opacity = "0"; document.body.appendChild(ta); ta.select(); const ok = document.execCommand("copy"); document.body.removeChild(ta); return ok; } catch (e) { return false; }
+}
+function copyText(text) {
+  try { if (navigator.clipboard && navigator.clipboard.writeText) return navigator.clipboard.writeText(text).then(() => true, () => fallbackCopy(text)); } catch (e) { /* use fallback */ }
+  return Promise.resolve(fallbackCopy(text));
+}
+const capCache = {};
+function getCap(name) {
+  if (!capCache[name]) capCache[name] = (async () => { try { return window.claude && typeof window.claude.use === "function" ? await window.claude.use(name) : null; } catch (e) { return null; } })();
+  return capCache[name];
+}
+function safeName(s) { return String(s || "HM Sheets").replace(/[\\/:*?"<>|]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 80) || "HM Sheets"; }
+
+function App() {
+  const [wb, setWb] = useState(() => { const saved = LS.get(STORE_KEY, null); return validWorkbook(saved) ? normalizeWorkbook(saved) : makeStarterWorkbook(); });
+  const wbRef = useRef(wb);
+  const hist = useRef({ past: [], future: [] });
+  const [activeId, setActiveId] = useState(() => wb.activeSheet || wb.sheets[0].id);
+  const [dark, setDark] = useState(() => { const s = LS.get("hmsheets.dark", null); if (typeof s === "boolean") return s; const t = document.documentElement.getAttribute("data-theme"); if (t === "dark") return true; if (t === "light") return false; try { return window.matchMedia("(prefers-color-scheme: dark)").matches; } catch (e) { return false; } });
+  const [customLogo, setCustomLogo] = useState(() => LS.get("hmsheets.logo", null));
+  const [customWords, setCustomWordsState] = useState(() => LS.get("hmsheets.words", {}) || {});
+  const [sel, setSel] = useState({ ar: 1, ac: 1, fr: 1, fc: 1 });
+  const [edit, setEdit] = useState(null);
+  const [drawer, setDrawer] = useState(null);
+  const [palette, setPalette] = useState(null);
+  const [modal, setModal] = useState(null);
+  const [menu, setMenu] = useState(null);
+  const [xray, setXray] = useState(false);
+  const [diffId, setDiffId] = useState(null);
+  const [present, setPresent] = useState(false);
+  const [chartDock, setChartDock] = useState(() => LS.get("hmsheets.dock", "side"));
+  const [toasts, setToasts] = useState([]);
+  const [fillPreview, setFillPreview] = useState(null);
+  const [auditTick, setAuditTick] = useState(0);
+  const [acIdx, setAcIdx] = useState(0); const [acOff, setAcOff] = useState(false);
+  const [tabEdit, setTabEdit] = useState(null);
+  const [dragOver, setDragOver] = useState(false);
+  const [saveState, setSaveState] = useState("saved");
+  const [copilotTrigger, setCopilotTrigger] = useState(null);
+  const [voice, setVoice] = useState({ kind: null, listening: false });
+  const [, setTick] = useState(0);
+
+  const gridRef = useRef(null); const scrollRef = useRef(null); const barRef = useRef(null); const cellEdRef = useRef(null); const fileRef = useRef(null);
+  const drag = useRef(null); const clip = useRef(null); const pendingScroll = useRef(true); const dictRef = useRef(null); const srRef = useRef(null);
+
+  const sheet = wb.sheets.find((s) => s.id === activeId) || wb.sheets[0];
+  useEffect(() => { if (!wb.sheets.find((s) => s.id === activeId)) setActiveId(wb.sheets[0].id); }, [wb.sheets, activeId]);
+
+  /* ----- derived ----- */
+  const engine = useMemo(() => createEngine(wb), [wb.sheets, wb.names]);
+  const comp = useMemo(() => engine.computeSheet(sheet.id), [engine, sheet.id]);
+  const graph = useMemo(() => buildDependencyGraph(wb), [wb.sheets, wb.names]);
+  const cfMap = useMemo(() => evalCF(sheet, comp.values), [sheet, comp]);
+  const rng = { r1: Math.min(sel.ar, sel.fr), r2: Math.max(sel.ar, sel.fr), c1: Math.min(sel.ac, sel.fc), c2: Math.max(sel.ac, sel.fc) };
+  const activeAddr = A(sel.ar, sel.ac);
+  const activeCell = sheet.cells[activeAddr];
+  const activeRaw = activeCell ? activeCell.v ?? "" : "";
+  const hidden = useMemo(() => {
+    const f = sheet.filter; if (!f) return null; const ur = usedRange(sheet); if (!ur) return null; const h = new Set();
+    for (let r = 1; r <= ur.r2; r++) {
+      let isTotal = false; for (let c = 0; c <= ur.c2; c++) { const v = comp.values.get(A(r, c)); if (typeof v === "string" && /\btotal\b/i.test(v)) isTotal = true; }
+      if (isTotal) continue;
+      const v = comp.values.get(A(r, f.c)); const t = formatValue(v ?? null, ((sheet.cells[A(r, f.c)] || {}).s || {}).fmt).toLowerCase();
+      const hit = f.op === "neq" ? t !== f.v.toLowerCase() : t === f.v.toLowerCase();
+      if (!hit) h.add(r);
+    }
+    return h;
+  }, [sheet, comp]);
+  const snap = diffId ? wb.snapshots.find((s) => s.id === diffId) : null;
+  const diffMap = useMemo(() => (snap ? diffSheet(snap.sheets.find((s) => s.id === sheet.id), sheet) : null), [snap, sheet]);
+  const xrInfo = useMemo(() => {
+    if (!xray) return null;
+    const prec = precedentsOf(graph, sheet.id, sel.ar, sel.ac, 3); const deps = dependentsOf(graph, sheet.id, sel.ar, sel.ac, 4);
+    const map = new Map(); const pre = sheet.id + "!";
+    for (const [k, d] of deps) if (k.startsWith(pre)) { const [r, c] = k.slice(pre.length).split(",").map(Number); map.set(A(r, c), d === 1 ? "d1" : "d2"); }
+    for (const [k, d] of prec.cells) if (k.startsWith(pre)) { const [r, c] = k.slice(pre.length).split(",").map(Number); map.set(A(r, c), d === 1 ? "p1" : "p2"); }
+    map.set(activeAddr, "self");
+    return { prec, deps, map };
+  }, [xray, graph, sheet, sel.ar, sel.ac, activeAddr]);
+  const editRefs = useMemo(() => {
+    if (!edit || !isFormula(edit.text)) return [];
+    const body = edit.text.slice(1); let toks; try { toks = tokenize(body); } catch (e) { return []; }
+    const out = [];
+    for (let i = 0; i < toks.length; i++) {
+      const t = toks[i];
+      if (t.t === "ref") {
+        if (toks[i + 1] && toks[i + 1].t === "colon" && toks[i + 2] && toks[i + 2].t === "ref") { const b = toks[i + 2]; out.push({ sheet: t.sheet, g: { r1: Math.min(t.r, b.r), c1: Math.min(t.c, b.c), r2: Math.max(t.r, b.r), c2: Math.max(t.c, b.c) }, text: body.slice(t.s, b.e) }); i += 2; }
+        else out.push({ sheet: t.sheet, g: { r1: t.r, c1: t.c, r2: t.r, c2: t.c }, text: body.slice(t.s, t.e) });
+      } else if (t.t === "name") {
+        const key = Object.keys(wb.names).find((n) => n.toLowerCase() === t.v.toLowerCase());
+        if (key) { const d = wb.names[key]; const g = parseRangeA1(d.ref); const sh = wb.sheets.find((s) => s.id === d.sheet); if (g && sh) out.push({ sheet: sh.name, g, text: key }); }
+      }
+    }
+    return out.map((x, i) => ({ ...x, color: REF_COLORS[i % REF_COLORS.length] }));
+  }, [edit && edit.text, wb.names, wb.sheets]);
+  const hlMap = useMemo(() => {
+    if (!editRefs.length) return null; const m = new Map();
+    for (const x of editRefs) {
+      if (x.sheet && x.sheet.toLowerCase() !== sheet.name.toLowerCase()) continue;
+      const { r1, c1, r2, c2 } = x.g; if ((r2 - r1 + 1) * (c2 - c1 + 1) > 4000) continue;
+      for (let r = r1; r <= r2; r++) for (let c = c1; c <= c2; c++) m.set(A(r, c), { color: x.color, mask: (r === r1 ? 2 : 0) | (c === c2 ? 4 : 0) | (r === r2 ? 8 : 0) | (c === c1 ? 16 : 0) });
+    }
+    return m;
+  }, [editRefs, sheet.name]);
+  const suggestions = useMemo(() => {
+    if (!edit || !isFormula(edit.text) || acOff) return [];
+    const caret = edit.caret ?? edit.text.length; const before = edit.text.slice(0, caret);
+    const m = /([A-Za-z_][A-Za-z0-9_.]*)$/.exec(before); if (!m || m[1].length < 1) return [];
+    if (/[A-Za-z]{1,3}\d+$/.test(m[1])) return [];
+    const p = m[1].toUpperCase();
+    const fn = FUNC_NAMES.filter((f) => f.startsWith(p)).map((f) => ({ kind: "fn", name: f, doc: FUNC_DOCS[f] }));
+    const nm = Object.keys(wb.names).filter((n) => n.toUpperCase().startsWith(p)).map((n) => ({ kind: "name", name: n, doc: "Named Variable" }));
+    const list = [...nm, ...fn].slice(0, 8);
+    if (list.length === 1 && list[0].name.toUpperCase() === p && list[0].kind === "name") return [];
+    return list;
+  }, [edit, acOff, wb.names]);
+  const signature = useMemo(() => {
+    if (!edit || !isFormula(edit.text)) return null;
+    const before = edit.text.slice(0, edit.caret ?? edit.text.length); let depth = 0; let inStr = false;
+    for (let i = before.length - 1; i >= 0; i--) { const ch = before[i]; if (ch === '"') inStr = !inStr; if (inStr) continue; if (ch === ")") depth++; else if (ch === "(") { if (depth === 0) { const m = /([A-Za-z_][A-Za-z0-9_.]*)\s*$/.exec(before.slice(0, i)); return m && FUNC_DOCS[m[1].toUpperCase()] ? FUNC_DOCS[m[1].toUpperCase()] : null; } depth--; } }
+    return null;
+  }, [edit]);
+  const auditIssues = useMemo(() => (drawer === "audit" ? runAudit(wb, engine).map((x) => ({ ...x, sheetName: (wb.sheets.find((s) => s.id === x.sid) || {}).name })) : []), [drawer, engine, auditTick]); // eslint-disable-line
+  const auditAt = useMemo(() => new Date().toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit" }), [auditIssues]);
+
+  /* ----- persistence ----- */
+  useEffect(() => { const t = setTimeout(() => { setSaveState(LS.set(STORE_KEY, { ...wb, activeSheet: activeId }) ? "saved" : "unsaved"); }, 450); setSaveState("saving"); return () => clearTimeout(t); }, [wb, activeId]);
+  useEffect(() => { LS.set("hmsheets.dark", dark); }, [dark]);
+  useEffect(() => { LS.set("hmsheets.dock", chartDock); }, [chartDock]);
+  const setCustomWords = (w) => { setCustomWordsState(w); LS.set("hmsheets.words", w); };
+  const uploadLogo = (dataUrl) => { setCustomLogo(dataUrl); if (!LS.set("hmsheets.logo", dataUrl)) toast("Logo shown for this session. Browser storage is blocked, so it will not be remembered.", "warn"); else toast("Logo saved in this browser."); };
+
+  /* ----- toasts ----- */
+  const toast = useCallback((msg, tone) => { const id = uid(); setToasts((t) => [...t.slice(-3), { id, msg, tone }]); setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), 3400); }, []);
+
+  /* ----- history & commits ----- */
+  const commit = useCallback((fn, opts) => {
+    const prev = wbRef.current; const next = fn(prev); if (!next || next === prev) return false;
+    if (!(opts && opts.noHistory)) { const h = hist.current; h.past.push(prev); if (h.past.length > 50) h.past.shift(); h.future = []; }
+    wbRef.current = next; setWb(next); return true;
+  }, []);
+  const pushHistory = () => { const h = hist.current; h.past.push(wbRef.current); if (h.past.length > 50) h.past.shift(); h.future = []; setTick((t) => t + 1); };
+  const undo = () => { const h = hist.current; if (!h.past.length) return toast("Nothing to undo."); const prev = h.past.pop(); h.future.push(wbRef.current); wbRef.current = prev; setWb(prev); setEdit(null); };
+  const redo = () => { const h = hist.current; if (!h.future.length) return toast("Nothing to redo."); const next = h.future.pop(); h.past.push(wbRef.current); wbRef.current = next; setWb(next); setEdit(null); };
+  const updSheet = (fn, opts, sid) => commit((w) => mapSheet(w, sid || sheet.id, fn), opts);
+  const setCells = (patch, opts, sid) => updSheet((s) => patchCells(s, patch), opts, sid);
+
+  /* ----- selection helpers ----- */
+  const focusGrid = () => { if (gridRef.current) gridRef.current.focus({ preventScroll: true }); };
+  const select = (r, c, extend) => { pendingScroll.current = true; setSel((s) => (extend ? { ...s, fr: r, fc: c } : { ar: r, ac: c, fr: r, fc: c })); };
+  const ensureVisible = (r, c) => {
+    const sc = scrollRef.current; const grid = gridRef.current; if (!sc || !grid) return;
+    const td = grid.querySelector(`td[data-r="${r}"][data-c="${c}"]`); if (!td) return;
+    const stickyTop = COLHDR + (sheet.freezeRow && r > 0 ? sheet.rowH[0] || DEFAULT_H : 0); const stickyLeft = ROWHDR + (sheet.freezeCol && c > 0 ? sheet.colW[0] || DEFAULT_W : 0);
+    const top = td.offsetTop, left = td.offsetLeft, h = td.offsetHeight, w = td.offsetWidth;
+    if (!(sheet.freezeRow && r === 0)) { if (top - sc.scrollTop < stickyTop) sc.scrollTop = top - stickyTop; else if (top + h > sc.scrollTop + sc.clientHeight) sc.scrollTop = top + h - sc.clientHeight + 2; }
+    if (!(sheet.freezeCol && c === 0)) { if (left - sc.scrollLeft < stickyLeft) sc.scrollLeft = left - stickyLeft; else if (left + w > sc.scrollLeft + sc.clientWidth) sc.scrollLeft = left + w - sc.clientWidth + 2; }
+  };
+  useEffect(() => { if (pendingScroll.current) { pendingScroll.current = false; ensureVisible(sel.fr, sel.fc); } });
+  const jump = (sid, addr) => { const p = parseA1(addr); if (!p) return; setEdit(null); setActiveId(sid); pendingScroll.current = true; setSel({ ar: p.r, ac: p.c, fr: p.r, fc: p.c }); setTimeout(focusGrid, 0); };
+  const nextVisibleRow = (r, dir) => { let n = r + dir; while (hidden && hidden.has(n) && n > 0 && n < sheet.rows - 1) n += dir; return Math.max(0, Math.min(sheet.rows - 1, n)); };
+
+  /* ----- editing ----- */
+  const startEdit = (r, c, text, src, mode) => { setAcOff(false); setAcIdx(0); setEdit({ r, c, text, src, mode: mode || "edit", orig: (sheet.cells[A(r, c)] || {}).v ?? "", caret: text.length, sid: sheet.id }); };
+  const writeRaw = (sid, r, c, text, opts) => {
+    const sh = wbRef.current.sheets.find((s) => s.id === sid); const cur = sh.cells[A(r, c)]; const n = normalizeTyped(text, cur && cur.s);
+    const list = sh.validation && sh.validation[A(r, c)];
+    if (list && text !== "" && !isFormula(text) && !list.some((o) => o.toLowerCase() === String(text).trim().toLowerCase())) toast(`"${text}" is not in the dropdown list for ${A(r, c)}.`, "warn");
+    commit((w) => mapSheet(w, sid, (s) => patchCells(s, { [A(r, c)]: { v: n.v, s: n.s } })), opts);
+  };
+  const commitEdit = (dr, dc) => {
+    const e = edit; if (!e) return;
+    if (e.text !== e.orig) writeRaw(e.sid, e.r, e.c, e.text);
+    setEdit(null);
+    if (dr || dc) { const r = dr ? nextVisibleRow(e.r, dr) : e.r; const c = Math.max(0, Math.min(sheet.cols - 1, e.c + dc)); select(r, c); }
+    setTimeout(focusGrid, 0);
+  };
+  const cancelEdit = () => { setEdit(null); setTimeout(focusGrid, 0); };
+  const setEditText = (text, caret) => setEdit((e) => (e ? { ...e, text, caret: caret ?? text.length } : e));
+  const insertable = (text, caret) => { if (!isFormula(text)) return false; const before = text.slice(0, caret ?? text.length).trimEnd(); return /[=(,+\-*/^&<>:;]$/.test(before); };
+  const applySuggestion = (sg) => {
+    const e = edit; if (!e) return; const caret = e.caret ?? e.text.length; const before = e.text.slice(0, caret); const after = e.text.slice(caret);
+    const m = /([A-Za-z_][A-Za-z0-9_.]*)$/.exec(before); const head = before.slice(0, before.length - (m ? m[1].length : 0));
+    const ins = sg.kind === "fn" ? sg.name + "(" : sg.name; const text = head + ins + after;
+    setEdit({ ...e, text, caret: head.length + ins.length }); setAcIdx(0);
+    setTimeout(() => { const el = e.src === "bar" ? barRef.current : cellEdRef.current; if (el) { el.focus(); try { el.setSelectionRange(head.length + ins.length, head.length + ins.length); } catch (er) { /* ignore */ } } }, 0);
+  };
+  const editorKey = (ev) => {
+    const e = edit; if (!e) return;
+    if (suggestions.length) {
+      if (ev.key === "ArrowDown") { ev.preventDefault(); setAcIdx((i) => (i + 1) % suggestions.length); return; }
+      if (ev.key === "ArrowUp") { ev.preventDefault(); setAcIdx((i) => (i - 1 + suggestions.length) % suggestions.length); return; }
+      if (ev.key === "Tab" || (ev.key === "Enter" && !ev.ctrlKey)) { ev.preventDefault(); applySuggestion(suggestions[Math.min(acIdx, suggestions.length - 1)]); return; }
+      if (ev.key === "Escape") { ev.preventDefault(); setAcOff(true); return; }
+    }
+    if (ev.key === "Enter") { ev.preventDefault(); commitEdit(ev.shiftKey ? -1 : 1, 0); }
+    else if (ev.key === "Tab") { ev.preventDefault(); commitEdit(0, ev.shiftKey ? -1 : 1); }
+    else if (ev.key === "Escape") { ev.preventDefault(); cancelEdit(); }
+    else if (e.mode === "enter" && e.src === "cell" && !isFormula(e.text) && ["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(ev.key)) {
+      ev.preventDefault(); const d = { ArrowUp: [-1, 0], ArrowDown: [1, 0], ArrowLeft: [0, -1], ArrowRight: [0, 1] }[ev.key]; commitEdit(d[0], d[1]);
+    } else if (ev.key.length === 1) setAcOff(false);
+  };
+  const trackCaret = (ev) => { const el = ev.target; setEdit((e) => (e ? { ...e, caret: el.selectionStart ?? e.text.length } : e)); };
+
+  /* ----- structural & ops ----- */
+  const values = comp.values;
+  const forSel = (fn) => { for (let r = rng.r1; r <= Math.min(rng.r2, rng.r1 + 4999); r++) for (let c = rng.c1; c <= rng.c2; c++) fn(r, c, A(r, c)); };
+  const styleSel = (fn) => { const patch = {}; forSel((r, c, a) => { const cur = sheet.cells[a] || {}; const s = fn({ ...(cur.s || {}) }); for (const k of Object.keys(s)) if (s[k] === undefined || s[k] === null || s[k] === "") delete s[k]; patch[a] = { v: cur.v ?? "", s }; }); setCells(patch); };
+  const activeStyle = (activeCell && activeCell.s) || {};
+  const toggleStyle = (key) => { const on = !activeStyle[key]; styleSel((s) => ({ ...s, [key]: on ? 1 : undefined })); };
+  const setFmt = (fmt) => { const on = activeStyle.fmt !== fmt; styleSel((s) => ({ ...s, fmt: on ? fmt : undefined })); toast(on ? { inr: "₹ Indian format applied (12,34,567).", lakh: "₹ Lakh / Crore short format applied.", usd: "$ format applied.", pct: "% format applied." }[fmt] : "Number format cleared."); };
+  const setType = (type) => {
+    const patch = {};
+    forSel((r, c, a) => { const cur = sheet.cells[a] || {}; const s = { ...(cur.s || {}) }; if (type) s.type = type; else delete s.type; let v = cur.v ?? ""; if (type === "checkbox") { const lit = parseLiteral(v); if (typeof lit !== "boolean" && !isFormula(v)) v = lit === 1 || /^(yes|y|done|x)$/i.test(String(v)) ? "TRUE" : "FALSE"; if (s.al === undefined) s.al = "c"; } patch[a] = { v, s }; });
+    setCells(patch); toast(type ? ({ checkbox: "Checkbox", status: "Status pill", progress: "Progress bar" }[type] + " applied to " + rangeA1(rng) + ".") : "Smart type removed.");
+  };
+  const clearSel = () => { const patch = {}; forSel((r, c, a) => { const cur = sheet.cells[a]; if (cur && cur.v !== "" && cur.v !== undefined) patch[a] = { v: cur.s && cur.s.type === "checkbox" ? "FALSE" : "" }; }); if (Object.keys(patch).length) setCells(patch); };
+  const structural = (axis, at, count) => { commit((w) => structuralChange(w, sheet.id, axis, at, count)); setEdit(null); };
+  const blockFor = () => dataBlock(sheet, values, rng.r2 > rng.r1 ? rng : null);
+  const doSort = (dir) => { const b = blockFor(); if (!b) return toast("Nothing to sort.", "warn"); updSheet((s) => sortSheet(s, values, b, sel.ac, dir)); toast(`Sorted rows ${b.r1 + 1}–${b.r2 + 1} by column ${colName(sel.ac)} ${dir === "desc" ? "big → small" : "small → big"}.`); };
+  const doDedupe = () => { const b = blockFor(); if (!b) return toast("Nothing to check.", "warn"); const cols = rng.c2 > rng.c1 ? Array.from({ length: rng.c2 - rng.c1 + 1 }, (_, i) => rng.c1 + i) : Array.from({ length: b.c2 - b.c1 + 1 }, (_, i) => b.c1 + i); const res = removeDuplicateRows(sheet, values, b, cols); if (!res.removed) return toast("No duplicate rows found in rows " + (b.r1 + 1) + "–" + (b.r2 + 1) + "."); updSheet(() => res.sheet); toast(`Removed ${res.removed} duplicate row${res.removed > 1 ? "s" : ""}.`); };
+  const doTrim = () => { const g = rng.r2 > rng.r1 || rng.c2 > rng.c1 ? rng : usedRange(sheet); if (!g) return; const res = trimCells(sheet, g); if (!res.n) return toast("No extra spaces found."); updSheet(() => res.sheet); toast(`Trimmed ${res.n} cell${res.n > 1 ? "s" : ""}.`); };
+  const doFillBlanks = () => { const g = rng.r2 > rng.r1 ? rng : (() => { const b = blockFor(); return b ? { r1: b.r1, r2: b.r2, c1: sel.ac, c2: sel.ac } : null; })(); if (!g) return; const res = fillDownBlanks(sheet, g); if (!res.filled) return toast("No blank cells below a value in that range."); updSheet(() => res.sheet); toast(`Filled ${res.filled} blank cell${res.filled > 1 ? "s" : ""}.`); };
+  const doSplit = (delim) => { const g = rng.r2 > rng.r1 ? rng : (() => { const b = blockFor(); return b ? { r1: b.r1, r2: b.r2 } : { r1: sel.ar, r2: sel.ar }; })(); const res = splitColumn(sheet, g, sel.ac, delim); if (res.parts < 2) return toast("No cells contained that delimiter.", "warn"); updSheet(() => res.sheet); toast(`Split into ${res.parts} columns.`); };
+  const filterByValue = (op) => { const v = formatValue(values.get(activeAddr) ?? null, activeStyle.fmt); updSheet((s) => ({ ...s, filter: { c: sel.ac, v, op: op || "eq" } })); toast(`Filter: ${op === "neq" ? "hiding" : "showing only"} "${v}" in column ${colName(sel.ac)}.`); };
+  const addSheet = (base, cells) => {
+    const names = new Set(wbRef.current.sheets.map((s) => s.name.toLowerCase())); let name = base || "Sheet" + (wbRef.current.sheets.length + 1); let k = 2; const b0 = name; while (names.has(name.toLowerCase())) name = b0 + " " + k++;
+    const sh = makeBlankSheet(name); if (cells) { sh.cells = cells; sh.freezeRow = true; sh.colW = { 0: 180 }; }
+    commit((w) => ({ ...w, sheets: [...w.sheets, sh] })); setActiveId(sh.id); setSel({ ar: 0, ac: 0, fr: 0, fc: 0 }); return sh;
+  };
+  const renameSheet = (id, name) => {
+    const nm = name.trim(); const sh = wbRef.current.sheets.find((s) => s.id === id); if (!sh || !nm || nm === sh.name) return;
+    if (wbRef.current.sheets.some((s) => s.id !== id && s.name.toLowerCase() === nm.toLowerCase())) return toast("Another sheet already has that name.", "warn");
+    if (/[\\/?*[\]:!]/.test(nm)) return toast("Sheet names cannot contain \\ / ? * [ ] : !", "warn");
+    const old = sh.name;
+    commit((w) => ({ ...w, sheets: w.sheets.map((s) => { const cells = {}; for (const [a, cell] of Object.entries(s.cells)) cells[a] = isFormula(cell.v) ? { ...cell, v: renameSheetInFormula(cell.v, old, nm) } : cell; return { ...s, name: s.id === id ? nm : s.name, cells }; }) }));
+  };
+  const duplicateSheet = (id) => { const sh = wbRef.current.sheets.find((s) => s.id === id); if (!sh) return; const copy = JSON.parse(JSON.stringify(sh)); copy.id = "s_" + uid(); const names = new Set(wbRef.current.sheets.map((s) => s.name.toLowerCase())); let n = sh.name + " (copy)"; let k = 2; while (names.has(n.toLowerCase())) n = sh.name + " (copy " + k++ + ")"; copy.name = n; copy.charts = (copy.charts || []).map((c) => ({ ...c, id: uid() })); commit((w) => { const i = w.sheets.findIndex((s) => s.id === id); const sheets = [...w.sheets]; sheets.splice(i + 1, 0, copy); return { ...w, sheets }; }); setActiveId(copy.id); };
+  const deleteSheet = (id) => { if (wbRef.current.sheets.length < 2) return toast("A workbook needs at least one sheet.", "warn"); commit((w) => { const names = {}; for (const [n, d] of Object.entries(w.names)) if (d.sheet !== id) names[n] = d; return { ...w, sheets: w.sheets.filter((s) => s.id !== id), names }; }); };
+  const saveSnapshot = (name) => { commit((w) => ({ ...w, snapshots: [...w.snapshots, { id: uid(), name, ts: Date.now(), sheets: JSON.parse(JSON.stringify(w.sheets)), names: { ...w.names } }].slice(-20) })); toast(`Checkpoint "${name}" saved.`); };
+  const restoreSnapshot = (id) => { const sn = wbRef.current.snapshots.find((s) => s.id === id); if (!sn) return; commit((w) => ({ ...w, sheets: JSON.parse(JSON.stringify(sn.sheets)), names: { ...sn.names } })); setDiffId(null); toast(`Restored "${sn.name}". Press Ctrl+Z to undo.`); };
+  const fixIssue = (it) => {
+    const sh = wbRef.current.sheets.find((s) => s.id === it.sid); const p = parseA1(it.addr);
+    for (const d of [-1, 1, -2, 2]) { const src = sh.cells[A(p.r + d, p.c)]; if (src && isFormula(src.v)) { const f = shiftFormula(src.v, -d, 0); setCells({ [it.addr]: { v: f } }, null, it.sid); toast(`${it.addr} now uses ${f}`); setAuditTick((t) => t + 1); return; } }
+    toast("No neighbouring formula to copy.", "warn");
+  };
+  const sliderFor = (r, c) => {
+    const a = A(r, c); const cell = sheet.cells[a]; const lit = cell && !isFormula(cell.v) ? parseLiteral(cell.v) : null;
+    if (typeof lit !== "number") return toast("Sliders work on cells holding a typed number. " + a + " " + (cell && isFormula(cell.v) ? "has a formula; use Goal Seek instead." : "is not a number."), "warn");
+    setModal({ type: "slider", addr: a, value: lit, fmt: (cell.s || {}).fmt, existing: sheet.sliders[a] || null });
+  };
+  const goalDefaults = () => {
+    let target = ""; let changing = ""; let value = "";
+    const cell = sheet.cells[activeAddr];
+    if (cell && isFormula(cell.v)) { target = activeAddr; const v = values.get(activeAddr); if (typeof v === "number") value = String(Math.round(v * 1.1 * 100) / 100); }
+    if (target) {
+      const prec = precedentsOf(graph, sheet.id, sel.ar, sel.ac, 6); let best = null;
+      for (const [k, d] of prec.cells) { if (graph.has(k)) continue; const [sid, rc] = k.split("!"); const [r, c] = rc.split(",").map(Number); const sh = wb.sheets.find((s) => s.id === sid); const cl = sh && sh.cells[A(r, c)]; if (!cl || typeof parseLiteral(cl.v) !== "number") continue; const score = (sh.sliders[A(r, c)] ? -10 : 0) + (Object.values(wb.names).some((n) => n.sheet === sid && n.ref === A(r, c)) ? -5 : 0) + d; if (!best || score < best.score) best = { score, sid, addr: A(r, c) }; }
+      if (best) { const nm = Object.entries(wb.names).find(([, n]) => n.sheet === best.sid && n.ref === best.addr); changing = nm ? nm[0] : refLabel(wb, best.sid, best.addr, sheet.id); }
+    }
+    return { target, changing, value };
+  };
+  const insertFunction = (fn) => {
+    const multi = rng.r2 > rng.r1 || rng.c2 > rng.c1;
+    if (multi && ["SUM", "AVERAGE", "COUNT", "MAX", "MIN", "MEDIAN"].includes(fn)) {
+      const patch = {}; let dest;
+      if (rng.c1 === rng.c2 || rng.r2 > rng.r1) { const r = rng.r2 + 1; for (let c = rng.c1; c <= rng.c2; c++) { const s = (sheet.cells[A(rng.r2, c)] || {}).s; patch[A(r, c)] = { v: `=${fn}(${A(rng.r1, c)}:${A(rng.r2, c)})`, s: { ...(s && s.fmt && fn !== "COUNT" ? { fmt: s.fmt } : {}), b: 1 } }; } dest = { r, c: rng.c1 }; }
+      else { const c = rng.c2 + 1; patch[A(rng.r1, c)] = { v: `=${fn}(${A(rng.r1, rng.c1)}:${A(rng.r1, rng.c2)})`, s: { b: 1 } }; dest = { r: rng.r1, c }; }
+      setCells(patch); select(dest.r, dest.c); toast(`${fn} added below the selection.`); return;
+    }
+    let text = "=" + fn + "(";
+    if (["SUM", "AVERAGE", "COUNT", "MAX", "MIN", "MEDIAN"].includes(fn)) { let r = sel.ar - 1; while (r >= 0 && typeof values.get(A(r, sel.ac)) === "number") r--; if (r < sel.ar - 1) text += `${A(r + 1, sel.ac)}:${A(sel.ar - 1, sel.ac)})`; }
+    else if (fn === "SPARKLINE") { let c = sel.ac + 1; while (typeof values.get(A(sel.ar, c)) === "number") c++; if (c > sel.ac + 2) text += `${A(sel.ar, sel.ac + 1)}:${A(sel.ar, c - 1)})`; }
+    startEdit(sel.ar, sel.ac, text, "cell", "edit");
+  };
+  const hospitality = (kind) => {
+    const t = sheetTable(sheet, values); const n = Math.max(2, sel.ar + 1);
+    const col = (re) => { if (!t) return null; const ci = t.colInfo.find((x) => re.test(x.header)); return ci ? colName(ci.c) : null; };
+    const days = wb.names.DaysInMonth ? "DaysInMonth" : "30"; const comm = wb.names.OTACommission ? "OTACommission" : "0.18";
+    const arr = col(/\b(arr|adr)\b/i), occ = col(/occ/i), rooms = col(/^rooms?\b/i), rn = col(/room\s*nights/i), gross = col(/gross|room\s*rev|revenue/i), share = col(/ota\s*share|ota/i);
+    const recipes = {
+      revpar: [arr && occ, `=${arr}${n}*${occ}${n}`, "RevPAR = ARR × Occupancy %"],
+      arr: [gross && rn, `=IFERROR(${gross}${n}/${rn}${n},0)`, "ARR = Room Revenue ÷ Room Nights"], adr: [gross && rn, `=IFERROR(${gross}${n}/${rn}${n},0)`, "ADR = Room Revenue ÷ Room Nights"],
+      occ: [rn && rooms, `=IFERROR(${rn}${n}/(${rooms}${n}*${days}),0)`, "Occupancy % = Room Nights ÷ (Rooms × Days)"],
+      ota: [gross && share, `=${gross}${n}*${share}${n}*${comm}`, "OTA Commission = Gross × OTA Share × " + comm],
+      roomnights: [rooms && occ, `=ROUND(${rooms}${n}*${occ}${n}*${days},0)`, "Room Nights = Rooms × Occupancy × Days"],
+    };
+    const [ok, f, label] = recipes[kind];
+    if (ok) { if (sel.ar === 0) select(1, sel.ac); startEdit(Math.max(1, sel.ar), sel.ac, f, "cell", "edit"); toast(label + ". Press Enter to insert."); if (kind === "arr" || kind === "occ" || kind === "roomnights") { /* ok */ } }
+    else { startEdit(sel.ar, sel.ac, "=", "cell", "edit"); toast(label + ". This sheet has no matching headers, so click the input cells to build it.", "warn"); }
+  };
+  const saveFile = async (filename, data) => {
+    const dl = await getCap("downloads");
+    if (dl) { try { await dl.save({ filename, data }); toast("Saved " + filename); return true; } catch (e) { if (e && e.code === "declined") toast("Download cancelled."); else if (e && e.code === "rejected_extension") toast("This file type cannot be saved here.", "warn"); else toast("Download is not available in this view.", "warn"); return false; } }
+    try { const blob = data instanceof Blob ? data : new Blob([data]); const url = URL.createObjectURL(blob); const a = document.createElement("a"); a.href = url; a.download = filename; document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 4000); toast("Downloading " + filename); return true; } catch (e) { toast("Download is not available in this view.", "warn"); return false; }
+  };
+  const exportAs = (kind) => {
+    const base = safeName(wb.title);
+    if (kind === "csv") return saveFile(base + " - " + safeName(sheet.name) + ".csv", sheetToCSV(sheet, values, ","));
+    if (kind === "json") return saveFile(base + ".json", JSON.stringify({ ...wb, activeSheet: activeId }, null, 1));
+    try { const buf = buildXlsx(wb, engine); return saveFile(base + ".xlsx", new Blob([buf], { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" })); } catch (e) { toast("Excel export failed: " + (e && e.message), "warn"); }
+  };
+  const exportReport = (node) => {
+    if (!node) return; const css = (document.getElementById("hm-css") || {}).textContent || "";
+    const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${safeName(wb.title)} — Hospitality Minds</title><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Manrope:wght@600;700;800&display=swap"><style>${css}</style></head><body class="${dark ? "dark" : ""}" style="margin:0;background:${dark ? "#020617" : "#fff"}"><div class="${dark ? "dark" : ""}"><div class="bg-white text-slate-900 dark:bg-slate-950 dark:text-slate-100 font-sans">${node.outerHTML}</div></div></body></html>`;
+    saveFile(safeName(wb.title) + " - Executive Report.html", html);
+  };
+  const importFiles = async (files) => {
+    for (const f of Array.from(files || [])) {
+      const ext = (f.name.split(".").pop() || "").toLowerCase(); const base = f.name.replace(/\.[^.]+$/, "").slice(0, 30) || "Imported";
+      try {
+        if (ext === "xlsx" || ext === "xls" || ext === "xlsm" || ext === "ods") {
+          const book = XLSX.read(await f.arrayBuffer(), { type: "array", cellFormula: true, cellNF: true });
+          const added = []; const idByName = {};
+          for (const nm of book.SheetNames) { const sh = sheetFromXlsx(book.Sheets[nm], nm); added.push(sh); idByName[nm.toLowerCase()] = sh.id; }
+          const names = {};
+          for (const n of (book.Workbook && book.Workbook.Names) || []) { const m = /^(?:'((?:[^']|'')+)'|([^!]+))!\$?([A-Z]+)\$?(\d+)(?::\$?([A-Z]+)\$?(\d+))?$/.exec(n.Ref || ""); if (!m) continue; const sid = idByName[(m[1] || m[2]).replace(/''/g, "'").toLowerCase()]; if (!sid) continue; names[n.Name] = { sheet: sid, ref: m[3] + m[4] + (m[5] ? ":" + m[5] + m[6] : "") }; }
+          commit((w) => { const taken = new Set(w.sheets.map((s) => s.name.toLowerCase())); const fixed = added.map((s) => { let nm = s.name; let k = 2; while (taken.has(nm.toLowerCase())) nm = s.name + " " + k++; taken.add(nm.toLowerCase()); return { ...s, name: nm }; }); return { ...w, sheets: [...w.sheets, ...fixed], names: { ...names, ...w.names } }; });
+          if (added[0]) setActiveId(added[0].id); toast(`Imported ${added.length} sheet${added.length > 1 ? "s" : ""} from ${f.name}.`);
+        } else if (ext === "json") {
+          const obj = JSON.parse(await f.text());
+          if (validWorkbook(obj)) { commit(() => normalizeWorkbook(obj)); setActiveId(obj.activeSheet || obj.sheets[0].id); toast("Workbook loaded from " + f.name + ". Ctrl+Z brings the previous one back."); }
+          else if (Array.isArray(obj) && obj.length && typeof obj[0] === "object" && !Array.isArray(obj[0])) { const keys = [...new Set(obj.flatMap((o) => Object.keys(o)))]; addSheet(base, null); const rows = [keys, ...obj.map((o) => keys.map((k) => (o[k] === undefined || o[k] === null ? "" : typeof o[k] === "object" ? JSON.stringify(o[k]) : String(o[k]))))]; const sh = sheetFromRows(rows, base); commit((w) => ({ ...w, sheets: w.sheets.map((s, i) => (i === w.sheets.length - 1 ? { ...sh, id: s.id, name: s.name } : s)) }), { noHistory: true }); toast(`Imported ${obj.length} records.`); }
+          else if (Array.isArray(obj) && Array.isArray(obj[0])) { const sh = sheetFromRows(obj.map((r) => r.map((v) => (v === null ? "" : String(v)))), base); commit((w) => ({ ...w, sheets: [...w.sheets, { ...sh, name: uniqueSheetName(w, base) }] })); setActiveId(sh.id); toast("Imported " + f.name); }
+          else toast("That JSON is not a workbook or a list of records.", "warn");
+        } else {
+          const text = await f.text(); const delim = ext === "tsv" || (ext !== "csv" && text.indexOf("\t") >= 0) ? "\t" : ",";
+          const rows = parseDelimited(text, delim); const sh = sheetFromRows(rows, base);
+          commit((w) => ({ ...w, sheets: [...w.sheets, { ...sh, name: uniqueSheetName(w, base) }] })); setActiveId(sh.id); setSel({ ar: 0, ac: 0, fr: 0, fc: 0 }); toast(`Imported ${rows.length} rows from ${f.name}.`);
+        }
+      } catch (e) { toast("Could not read " + f.name + ": " + (e && e.message ? e.message : "unknown error"), "warn"); }
+    }
+  };
+  const uniqueSheetName = (w, base) => { const taken = new Set(w.sheets.map((s) => s.name.toLowerCase())); let n = base; let k = 2; while (taken.has(n.toLowerCase())) n = base + " " + k++; return n; };
+  const openWhatsApp = () => { const { text } = whatsappSummary({ ...wb, activeSheet: sheet.id }, engine); setModal({ type: "whatsapp", text }); };
+  const addChart = () => {
+    let g = rng; if (g.r1 === g.r2 && g.c1 === g.c2) { const b = blockFor(); if (!b) return toast("Select a block of labels and numbers first.", "warn"); g = { r1: 0, r2: b.r2, c1: b.c1, c2: b.c2 }; }
+    const chart = { id: uid(), type: "bar", range: rangeA1(g), title: "Chart " + ((sheet.charts || []).length + 1), show: null };
+    const data = chartData(sheet, values, chart); if (!data || !data.series.length) return toast("That range has no numeric column to plot.", "warn");
+    if (data.series.length > 3) chart.show = [data.series[data.series.length - 1].name];
+    chart.title = (data.series.length === 1 || chart.show ? (chart.show ? chart.show[0] : data.series[0].name) : "Chart") .replace(/\s*\(.*?\)/g, "");
+    updSheet((s) => ({ ...s, charts: [...(s.charts || []), chart] })); setDrawer(chartDock === "bottom" ? drawer : "charts"); toast("Chart added from " + chart.range + ".");
+  };
+  const startVoice = () => {
+    const d = dictRef.current;
+    if (d) { d.start({ language: "en-IN" }).catch((e) => { if (e && e.code === "not_granted") { setVoice((v) => ({ ...v, kind: null })); toast("Microphone permission was declined.", "warn"); } else if (e && e.code !== "stopped") toast("Voice input is not available right now.", "warn"); }); return; }
+    const SR = window.SpeechRecognition || window.webkitSpeechRecognition; if (!SR) return;
+    try {
+      const rec = new SR(); rec.lang = "en-IN"; rec.interimResults = false; rec.maxAlternatives = 1;
+      rec.onresult = (ev) => { const t = ev.results[0][0].transcript; setPalette({ q: t }); };
+      rec.onerror = (ev) => { toast(ev.error === "not-allowed" ? "Microphone is blocked in this view." : "Voice input stopped: " + ev.error, "warn"); if (ev.error === "not-allowed") setVoice((v) => ({ ...v, kind: null })); };
+      rec.onend = () => setVoice((v) => ({ ...v, listening: false }));
+      srRef.current = rec; rec.start(); setVoice((v) => ({ ...v, listening: true }));
+    } catch (e) { toast("Voice input is not available here.", "warn"); }
+  };
+  useEffect(() => {
+    let alive = true;
+    getCap("dictation").then((d) => {
+      if (!alive) return;
+      if (d) { dictRef.current = d; setVoice({ kind: "dictation", listening: false }); d.onFinal(({ text }) => { if (text && text.trim()) setPalette((p) => ({ q: ((p && p.q ? p.q + " " : "") + text.trim()).trim() })); }); d.onState(({ state }) => setVoice((v) => ({ ...v, listening: state === "listening" || state === "starting" }))); }
+      else if (window.SpeechRecognition || window.webkitSpeechRecognition) setVoice({ kind: "webkit", listening: false });
+    });
+    return () => { alive = false; };
+  }, []);
+
+  /* ----- action runner (palette, toolbar, copilot) ----- */
+  const runAction = (id) => {
+    if (id.startsWith("fn:")) return insertFunction(id.slice(3));
+    if (id.startsWith("hm:")) return hospitality(id.slice(3));
+    switch (id) {
+      case "fmt:inr": return setFmt("inr"); case "fmt:lakh": return setFmt("lakh"); case "fmt:usd": return setFmt("usd"); case "fmt:pct": return setFmt("pct"); case "fmt:bold": return toggleStyle("b");
+      case "type:checkbox": return setType("checkbox"); case "type:status": return setType("status"); case "type:progress": return setType("progress");
+      case "cf": return setModal({ type: "cf" }); case "dedupe": return doDedupe(); case "trim": return doTrim(); case "fillblanks": return doFillBlanks();
+      case "split": return setModal({ type: "split", sample: (sheet.cells[activeAddr] || {}).v });
+      case "sort:asc": return doSort("asc"); case "sort:desc": return doSort("desc");
+      case "filter:value": return filterByValue("eq"); case "filter:clear": updSheet((s) => ({ ...s, filter: null })); return toast("Filter cleared.");
+      case "validation": return setModal({ type: "validation" });
+      case "freeze:row": updSheet((s) => ({ ...s, freezeRow: !s.freezeRow })); return toast(sheet.freezeRow ? "Top row unfrozen." : "Top row frozen.");
+      case "freeze:col": updSheet((s) => ({ ...s, freezeCol: !s.freezeCol })); return toast(sheet.freezeCol ? "First column unfrozen." : "First column frozen.");
+      case "find": return setModal({ type: "find" });
+      case "chart": return addChart(); case "pivot": return setDrawer("pivot"); case "copilot": return setDrawer("copilot");
+      case "insights": setDrawer("copilot"); return setCopilotTrigger({ n: Date.now(), text: "Auto-Insights" });
+      case "whatsapp": return openWhatsApp();
+      case "export:xlsx": return exportAs("xlsx"); case "export:csv": return exportAs("csv"); case "export:json": return exportAs("json");
+      case "import": return fileRef.current && fileRef.current.click();
+      case "sheet:add": return addSheet();
+      case "wb:new": return setModal({ type: "confirm", title: "Start a blank workbook?", body: "The current workbook is replaced. You can bring it back with Undo (Ctrl+Z) during this session, or export it first.", confirm: "New blank workbook", run: () => { const n = makeBlankWorkbook(); commit(() => n); setActiveId(n.sheets[0].id); setSel({ ar: 0, ac: 0, fr: 0, fc: 0 }); setDiffId(null); } });
+      case "wb:sample": return setModal({ type: "confirm", title: "Reload the sample workbook?", body: "This replaces the current workbook with the Hospitality Minds portfolio sample. Undo (Ctrl+Z) brings yours back.", confirm: "Reload sample", run: () => { const n = makeStarterWorkbook(); commit(() => n); setActiveId(n.sheets[0].id); setDiffId(null); } });
+      case "dark": return setDark((d) => !d);
+      case "slider": return sliderFor(sel.ar, sel.ac); case "whatif": return setDrawer("whatif");
+      case "goalseek": return setModal({ type: "goalseek", defaults: goalDefaults() });
+      case "xray": setXray((x) => !x); return;
+      case "audit": setAuditTick((t) => t + 1); return setDrawer("audit");
+      case "snapshot": saveSnapshot("Checkpoint " + (wb.snapshots.length + 1) + " · " + new Date().toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit" })); return setDrawer("snapshots");
+      case "diff": { if (!wb.snapshots.length) { setDrawer("snapshots"); return toast("Save a checkpoint first, then make changes and compare.", "warn"); } const last = wb.snapshots[wb.snapshots.length - 1]; setDiffId((d) => (d ? null : last.id)); return setDrawer("snapshots"); }
+      case "present": setEdit(null); return setPresent(true);
+      default: return toast("Unknown action " + id, "warn");
+    }
+  };
+
+  /* ----- context menu ----- */
+  const openContext = (x, y) => {
+    const cell = sheet.cells[activeAddr]; const isF = cell && isFormula(cell.v); const lit = cell && !isF ? parseLiteral(cell.v) : null;
+    const multi = rng.r2 > rng.r1 || rng.c2 > rng.c1; const nr = rng.r2 - rng.r1 + 1, nc = rng.c2 - rng.c1 + 1;
+    const nameEntry = Object.entries(wb.names).find(([, d]) => d.sheet === sheet.id && d.ref === activeAddr);
+    const items = [
+      { label: "Cut", icon: Scissors, kbd: "Ctrl+X", run: () => doCopy(true) }, { label: "Copy", icon: Copy, kbd: "Ctrl+C", run: () => doCopy(false) },
+      { label: "Paste", icon: ClipboardPaste, kbd: "Ctrl+V", disabled: !clip.current, run: () => clip.current && pasteInternal(clip.current) },
+      { label: "Clear contents", icon: Eraser, kbd: "Del", run: clearSel }, "-",
+      { header: "Power tools" },
+      typeof lit === "number" ? { label: sheet.sliders[activeAddr] ? "Edit Live Slider…" : "Convert to Live Slider…", icon: SlidersHorizontal, accent: true, run: () => sliderFor(sel.ar, sel.ac) } : null,
+      sheet.sliders[activeAddr] ? { label: "Remove slider", icon: X, run: () => { updSheet((s) => { const sl = { ...s.sliders }; delete sl[activeAddr]; return { ...s, sliders: sl }; }); } } : null,
+      isF ? { label: "Goal Seek…", icon: Target, accent: true, run: () => setModal({ type: "goalseek", defaults: goalDefaults() }) } : null,
+      { label: xray ? "Hide Formula X-Ray" : "Formula X-Ray", icon: ScanEye, accent: true, run: () => setXray((v) => !v) },
+      diffMap && diffMap.get(activeAddr) ? { label: "Restore cell from checkpoint", icon: RotateCcw, accent: true, run: () => setCells({ [activeAddr]: { v: diffMap.get(activeAddr).before } }) } : null,
+      { label: nameEntry ? `Rename variable “${nameEntry[0]}”…` : "Name this cell (Named Variable)…", icon: Tag, run: () => setModal({ type: "name" }) }, "-",
+      { label: `Insert ${nr > 1 ? nr + " rows" : "row"} above`, icon: Rows3, run: () => structural("row", rng.r1, nr) }, { label: `Insert ${nr > 1 ? nr + " rows" : "row"} below`, icon: Rows3, run: () => structural("row", rng.r2 + 1, nr) },
+      { label: `Delete ${nr > 1 ? nr + " rows" : "row " + (rng.r1 + 1)}`, icon: Trash2, run: () => structural("row", rng.r1, -nr) },
+      { label: `Insert ${nc > 1 ? nc + " columns" : "column"} left`, icon: Columns3, run: () => structural("col", rng.c1, nc) }, { label: `Insert ${nc > 1 ? nc + " columns" : "column"} right`, icon: Columns3, run: () => structural("col", rng.c2 + 1, nc) },
+      { label: `Delete ${nc > 1 ? nc + " columns" : "column " + colName(rng.c1)}`, icon: Trash2, run: () => structural("col", rng.c1, -nc) }, "-",
+      { label: "Sort small → big / A → Z", icon: ArrowDownAZ, run: () => doSort("asc") }, { label: "Sort big → small / Z → A", icon: ArrowUpAZ, run: () => doSort("desc") },
+      { label: `Show only “${formatValue(values.get(activeAddr) ?? null, activeStyle.fmt) || "(blank)"}”`, icon: Filter, run: () => filterByValue("eq") }, { label: `Hide “${formatValue(values.get(activeAddr) ?? null, activeStyle.fmt) || "(blank)"}”`, icon: EyeOff, run: () => filterByValue("neq") },
+      sheet.filter ? { label: "Clear filter", icon: Eye, run: () => updSheet((s) => ({ ...s, filter: null })) } : null, "-",
+      { label: "Conditional formatting…", icon: Highlighter, run: () => setModal({ type: "cf" }) }, { label: "Dropdown list…", icon: ListFilter, run: () => setModal({ type: "validation" }) },
+      multi ? { label: "Insert chart from selection", icon: BarChart3, run: addChart } : null,
+    ];
+    setMenu({ x, y, items });
+  };
+
+  /* ----- clipboard ----- */
+  const buildClip = (cut) => {
+    const rows = []; const cells = [];
+    for (let r = rng.r1; r <= rng.r2; r++) { if (hidden && hidden.has(r)) continue; const row = [], crow = []; for (let c = rng.c1; c <= rng.c2; c++) { const v = values.get(A(r, c)); row.push(v === undefined || v === null || isSpark(v) ? "" : isErr(v) ? v.err : typeof v === "number" ? plainNumber(v) : toStr(v)); const cl = sheet.cells[A(r, c)]; crow.push(cl ? JSON.parse(JSON.stringify(cl)) : null); } rows.push(row); cells.push(crow); }
+    const text = rows.map((r) => r.map((x) => (/[\t\n"]/.test(x) ? '"' + x.replace(/"/g, '""') + '"' : x)).join("\t")).join("\n");
+    return { text, cells, src: { sid: sheet.id, r1: rng.r1, c1: rng.c1, r2: rng.r2, c2: rng.c2 }, cut };
+  };
+  const doCopy = (cut) => { const c = buildClip(cut); clip.current = c; copyText(c.text); toast((cut ? "Cut " : "Copied ") + rangeA1(rng) + (cut ? ". Paste to move it." : ".")); };
+  const pasteInternal = (cb) => {
+    const h = cb.cells.length, w = cb.cells[0].length; const patch = {};
+    const tileR = rng.r2 - rng.r1 + 1 > h && (rng.r2 - rng.r1 + 1) % h === 0 ? (rng.r2 - rng.r1 + 1) / h : 1; const tileC = rng.c2 - rng.c1 + 1 > w && (rng.c2 - rng.c1 + 1) % w === 0 ? (rng.c2 - rng.c1 + 1) / w : 1;
+    for (let tr = 0; tr < tileR; tr++) for (let tc = 0; tc < tileC; tc++) for (let i = 0; i < h; i++) for (let j = 0; j < w; j++) {
+      const cl = cb.cells[i][j]; const r = rng.r1 + tr * h + i, c = rng.c1 + tc * w + j; const dr = r - (cb.src.r1 + i), dc = c - (cb.src.c1 + j);
+      patch[A(r, c)] = cl ? { v: isFormula(cl.v) && !cb.cut ? shiftFormula(cl.v, dr, dc) : cl.v, s: cl.s ? { ...cl.s } : {} } : null;
+    }
+    commit((wk) => {
+      let next = wk;
+      if (cb.cut && cb.src.sid) { const cl = {}; for (let r = cb.src.r1; r <= cb.src.r2; r++) for (let c = cb.src.c1; c <= cb.src.c2; c++) { const a = A(r, c); if (!(cb.src.sid === sheet.id && patch[a] !== undefined)) cl[a] = null; } next = mapSheet(next, cb.src.sid, (s) => patchCells(s, cl)); }
+      return mapSheet(next, sheet.id, (s) => patchCells(s, patch));
+    });
+    if (cb.cut) clip.current = null;
+    setSel({ ar: rng.r1, ac: rng.c1, fr: rng.r1 + h * tileR - 1, fc: rng.c1 + w * tileC - 1 });
+  };
+  const pasteText = (text) => {
+    const norm = text.replace(/\r\n?/g, "\n").replace(/\n$/, "");
+    if (clip.current && clip.current.text === norm) return pasteInternal(clip.current);
+    const rows = parseDelimited(norm, norm.indexOf("\t") >= 0 ? "\t" : norm.split("\n")[0].indexOf(",") >= 0 && !/^=/.test(norm) ? "," : "\t");
+    const patch = {}; rows.forEach((row, i) => row.forEach((v, j) => { const a = A(rng.r1 + i, rng.c1 + j); const cur = sheet.cells[a]; const n = normalizeTyped(v, cur && cur.s); patch[a] = { v: n.v, s: n.s }; }));
+    setCells(patch); const h = rows.length, w = Math.max(...rows.map((r) => r.length)); setSel({ ar: rng.r1, ac: rng.c1, fr: rng.r1 + h - 1, fc: rng.c1 + w - 1 }); toast(`Pasted ${h}×${w} cells.`);
+  };
+
+  /* ----- H: latest handlers for stable api ----- */
+  const H = useRef({}).current;
+  Object.assign(H, {
+    cellMouseDown(r, c, e) {
+      if (e.button === 2) { if (!(r >= rng.r1 && r <= rng.r2 && c >= rng.c1 && c <= rng.c2)) { if (edit) commitEdit(0, 0); select(r, c); } return; }
+      const act = e.target.closest && e.target.closest("[data-act]") ? e.target.closest("[data-act]").dataset.act : null;
+      if (act === "fill") { e.preventDefault(); drag.current = { mode: "fill", src: { ...rng } }; return; }
+      if (edit && isFormula(edit.text) && insertable(edit.text, edit.caret) && !(r === edit.r && c === edit.c)) {
+        e.preventDefault(); const caret = edit.caret ?? edit.text.length; const base = edit.text.slice(0, caret); const tail = edit.text.slice(caret);
+        const pfx = sheet.id !== edit.sid ? quoteSheet(sheet.name) + "!" : "";
+        const txt = base + pfx + A(r, c); setEdit({ ...edit, text: txt + tail, caret: txt.length }); drag.current = { mode: "ptr", base, tail, pfx, ar: r, ac: c };
+        setTimeout(() => { const el = edit.src === "bar" ? barRef.current : cellEdRef.current; if (el) { el.focus(); try { el.setSelectionRange(txt.length, txt.length); } catch (er) { /* ignore */ } } }, 0); return;
+      }
+      if (edit) commitEdit(0, 0);
+      if (act === "toggle") { e.preventDefault(); const a = A(r, c); const v = values.get(a); select(r, c); setCells({ [a]: { v: v === true ? "FALSE" : "TRUE" } }); focusGrid(); return; }
+      if (act === "dd") { e.preventDefault(); select(r, c); const opts = sheet.validation[A(r, c)] || []; const rect = e.target.closest("td").getBoundingClientRect(); setMenu({ x: rect.left, y: rect.bottom + 2, items: [{ header: "Choose value" }, ...opts.map((o) => ({ label: o, icon: CircleDot, run: () => writeRaw(sheet.id, r, c, o) })), "-", { label: "Clear", icon: Eraser, run: () => writeRaw(sheet.id, r, c, "") }] }); return; }
+      e.preventDefault(); select(r, c, e.shiftKey); drag.current = { mode: "sel" }; focusGrid();
+    },
+    cellMouseOver(r, c) {
+      const d = drag.current; if (!d) return;
+      if (d.mode === "sel") { pendingScroll.current = true; setSel((s) => (s.fr === r && s.fc === c ? s : { ...s, fr: r, fc: c })); }
+      else if (d.mode === "ptr") { const g = { r1: Math.min(d.ar, r), c1: Math.min(d.ac, c), r2: Math.max(d.ar, r), c2: Math.max(d.ac, c) }; const t = d.base + d.pfx + rangeA1(g); setEdit((e) => (e ? { ...e, text: t + d.tail, caret: t.length } : e)); }
+      else if (d.mode === "fill") {
+        const s = d.src; const dv = r > s.r2 ? r - s.r2 : r < s.r1 ? s.r1 - r : 0; const dh = c > s.c2 ? c - s.c2 : c < s.c1 ? s.c1 - c : 0;
+        let dst = null; if (dv >= dh && dv > 0) dst = { r1: Math.min(s.r1, r), r2: Math.max(s.r2, r), c1: s.c1, c2: s.c2 }; else if (dh > 0) dst = { r1: s.r1, r2: s.r2, c1: Math.min(s.c1, c), c2: Math.max(s.c2, c) };
+        setFillPreview(dst);
+      }
+    },
+    mouseUp() {
+      const d = drag.current; drag.current = null; if (!d) return;
+      if (d.mode === "fill") { setFillPreview((fp) => { if (fp) { setTimeout(() => { updSheet((s) => fillFrom(s, d.src, fp)); setSel({ ar: fp.r1, ac: fp.c1, fr: fp.r2, fc: fp.c2 }); }, 0); } return null; }); }
+      if (d.mode === "resizeCol" || d.mode === "resizeRow") document.body.style.cursor = "";
+    },
+    mouseMove(e) {
+      const d = drag.current; if (!d) return;
+      if (d.mode === "resizeCol") { const w = Math.max(32, Math.round(d.start + e.clientX - d.x)); commit((wk) => mapSheet(wk, d.sid, (s) => ({ ...s, colW: { ...s.colW, [d.c]: w } })), { noHistory: true }); }
+      if (d.mode === "resizeRow") { const h = Math.max(18, Math.round(d.start + e.clientY - d.y)); commit((wk) => mapSheet(wk, d.sid, (s) => ({ ...s, rowH: { ...s.rowH, [d.r]: h } })), { noHistory: true }); }
+    },
+    cellDblClick(r, c) { const cl = sheet.cells[A(r, c)]; if (cl && cl.s && cl.s.type === "checkbox") return; if (sheet.sliders[A(r, c)]) return; startEdit(r, c, cl ? String(cl.v ?? "") : "", "cell", "edit"); },
+    cellContext(r, c, e) { openContext(e.clientX, e.clientY); },
+    cellTouch(r, c) { if (edit) commitEdit(0, 0); select(r, c); },
+    colHeaderDown(c, e) { if (edit) commitEdit(0, 0); e.preventDefault(); if (e.shiftKey) setSel((s) => ({ ...s, fr: sheet.rows - 1, fc: c, ar: 0 })); else setSel({ ar: 0, ac: c, fr: sheet.rows - 1, fc: c }); focusGrid(); },
+    rowHeaderDown(r, e) { if (edit) commitEdit(0, 0); e.preventDefault(); if (e.shiftKey) setSel((s) => ({ ...s, fr: r, fc: sheet.cols - 1, ac: 0 })); else setSel({ ar: r, ac: 0, fr: r, fc: sheet.cols - 1 }); focusGrid(); },
+    selectAll() { setSel({ ar: 0, ac: 0, fr: sheet.rows - 1, fc: sheet.cols - 1 }); focusGrid(); },
+    colResizeStart(c, e) { e.preventDefault(); pushHistory(); drag.current = { mode: "resizeCol", c, x: e.clientX, start: sheet.colW[c] || DEFAULT_W, sid: sheet.id }; document.body.style.cursor = "col-resize"; },
+    rowResizeStart(r, e) { e.preventDefault(); pushHistory(); drag.current = { mode: "resizeRow", r, y: e.clientY, start: sheet.rowH[r] || DEFAULT_H, sid: sheet.id }; document.body.style.cursor = "row-resize"; },
+    autoFit(c) {
+      const cv = document.createElement("canvas").getContext("2d"); cv.font = "13px Inter, system-ui, sans-serif"; let w = 40;
+      for (let r = 0; r < sheet.rows; r++) { const a = A(r, c); const v = values.get(a); if (v === undefined || v === null) continue; const s = (sheet.cells[a] || {}).s || {}; if (s.type === "progress" || isSpark(v)) { w = Math.max(w, 120); continue; } const t = formatValue(v, s.fmt, s.dec); cv.font = (s.b ? "600 " : "") + (s.size === "lg" ? "16px" : "13px") + " Inter, system-ui, sans-serif"; w = Math.max(w, cv.measureText(t).width + (s.type === "status" ? 30 : 16) + (sheet.validation[a] ? 18 : 0)); }
+      updSheet((s) => ({ ...s, colW: { ...s.colW, [c]: Math.min(520, Math.ceil(w)) } })); toast("Column " + colName(c) + " fitted to content.");
+    },
+    sliderStart() { pushHistory(); },
+    sliderChange(r, c, v) { commit((wk) => mapSheet(wk, sheet.id, (s) => patchCells(s, { [A(r, c)]: { v: String(v) } })), { noHistory: true }); },
+  });
+  const api = useMemo(() => ({
+    cellMouseDown: (...a) => H.cellMouseDown(...a), cellMouseOver: (...a) => H.cellMouseOver(...a), cellDblClick: (...a) => H.cellDblClick(...a), cellContext: (...a) => H.cellContext(...a), cellTouch: (...a) => H.cellTouch(...a),
+    colHeaderDown: (...a) => H.colHeaderDown(...a), rowHeaderDown: (...a) => H.rowHeaderDown(...a), selectAll: () => H.selectAll(), colResizeStart: (...a) => H.colResizeStart(...a), rowResizeStart: (...a) => H.rowResizeStart(...a), autoFit: (c) => H.autoFit(c),
+    sliderStart: (...a) => H.sliderStart(...a), sliderChange: (...a) => H.sliderChange(...a),
+  }), []); // eslint-disable-line
+  useEffect(() => { const up = () => H.mouseUp(); const mv = (e) => H.mouseMove(e); window.addEventListener("mouseup", up); window.addEventListener("mousemove", mv); return () => { window.removeEventListener("mouseup", up); window.removeEventListener("mousemove", mv); }; }, []); // eslint-disable-line
+
+  /* ----- keyboard ----- */
+  const edgeJump = (r, c, dr, dc) => {
+    const has = (rr, cc) => { const v = values.get(A(rr, cc)); return v !== undefined && v !== null && v !== ""; };
+    let nr = r, nc = c; const inb = (rr, cc) => rr >= 0 && cc >= 0 && rr < sheet.rows && cc < sheet.cols;
+    if (has(r, c) && inb(r + dr, c + dc) && has(r + dr, c + dc)) { while (inb(nr + dr, nc + dc) && has(nr + dr, nc + dc)) { nr += dr; nc += dc; } }
+    else { nr += dr; nc += dc; while (inb(nr, nc) && !has(nr, nc) && inb(nr + dr, nc + dc)) { nr += dr; nc += dc; } if (!inb(nr, nc)) { nr -= dr; nc -= dc; } }
+    return [Math.max(0, Math.min(sheet.rows - 1, nr)), Math.max(0, Math.min(sheet.cols - 1, nc))];
+  };
+  const gridKey = (e) => {
+    if (e.target !== gridRef.current) return;
+    const mod = e.ctrlKey || e.metaKey; const k = e.key;
+    const dirs = { ArrowUp: [-1, 0], ArrowDown: [1, 0], ArrowLeft: [0, -1], ArrowRight: [0, 1] };
+    if (dirs[k]) {
+      e.preventDefault(); const [dr, dc] = dirs[k]; const fr = e.shiftKey ? sel.fr : sel.ar, fc = e.shiftKey ? sel.fc : sel.ac;
+      let nr, nc; if (mod) [nr, nc] = edgeJump(fr, fc, dr, dc); else { nr = dr ? nextVisibleRow(fr, dr) : fr; nc = Math.max(0, Math.min(sheet.cols - 1, fc + dc)); }
+      if (e.shiftKey) { pendingScroll.current = true; setSel((s) => ({ ...s, fr: nr, fc: nc })); } else select(nr, nc); return;
+    }
+    if (k === "Tab") { e.preventDefault(); select(sel.ar, Math.max(0, Math.min(sheet.cols - 1, sel.ac + (e.shiftKey ? -1 : 1)))); return; }
+    if (k === "Enter") { e.preventDefault(); if (e.altKey || (mod && false)) return; select(nextVisibleRow(sel.ar, e.shiftKey ? -1 : 1), sel.ac); return; }
+    if (k === "PageDown" || k === "PageUp") { e.preventDefault(); select(Math.max(0, Math.min(sheet.rows - 1, sel.ar + (k === "PageDown" ? 20 : -20))), sel.ac); return; }
+    if (k === "Home") { e.preventDefault(); select(mod ? 0 : sel.ar, 0); return; }
+    if (k === "F2") { e.preventDefault(); startEdit(sel.ar, sel.ac, String(activeRaw), "cell", "edit"); return; }
+    if (k === "Delete" || k === "Backspace") { e.preventDefault(); clearSel(); return; }
+    if (k === "Escape") { if (clip.current && clip.current.cut) clip.current = null; if (xray) setXray(false); return; }
+    if (mod && (k === "b" || k === "B")) { e.preventDefault(); toggleStyle("b"); return; }
+    if (mod && (k === "i" || k === "I")) { e.preventDefault(); toggleStyle("i"); return; }
+    if (mod && (k === "a" || k === "A")) { e.preventDefault(); H.selectAll(); return; }
+    if (mod && (k === "d" || k === "D")) { e.preventDefault(); if (rng.r2 > rng.r1) updSheet((s) => fillFrom(s, { ...rng, r2: rng.r1 }, rng)); return; }
+    if (k === " " && activeStyle.type === "checkbox") { e.preventDefault(); setCells({ [activeAddr]: { v: values.get(activeAddr) === true ? "FALSE" : "TRUE" } }); return; }
+    if (k.length === 1 && !mod && !e.altKey) { e.preventDefault(); if (sheet.sliders[activeAddr]) return toast("This cell is a slider. Drag it, or remove the slider to type.", "warn"); startEdit(sel.ar, sel.ac, k, "cell", "enter"); }
+  };
+  useEffect(() => {
+    const onKey = (e) => {
+      const mod = e.ctrlKey || e.metaKey; const k = e.key.toLowerCase(); const tag = (document.activeElement && document.activeElement.tagName) || ""; const inInput = /INPUT|TEXTAREA|SELECT/.test(tag);
+      if (mod && k === "k") { e.preventDefault(); setPalette((p) => (p ? null : { q: "" })); return; }
+      if (present) return;
+      if (mod && k === "f") { e.preventDefault(); setModal({ type: "find" }); return; }
+      if (mod && k === "z" && !inInput) { e.preventDefault(); if (e.shiftKey) redo(); else undo(); return; }
+      if (mod && k === "y" && !inInput) { e.preventDefault(); redo(); }
+    };
+    window.addEventListener("keydown", onKey); return () => window.removeEventListener("keydown", onKey);
+  });
+  useEffect(() => {
+    const isGrid = () => document.activeElement === gridRef.current;
+    const onCopy = (e) => { if (!isGrid()) return; const c = buildClip(false); clip.current = c; e.clipboardData.setData("text/plain", c.text); e.preventDefault(); toast("Copied " + rangeA1(rng) + "."); };
+    const onCut = (e) => { if (!isGrid()) return; const c = buildClip(true); clip.current = c; e.clipboardData.setData("text/plain", c.text); e.preventDefault(); toast("Cut " + rangeA1(rng) + ". Paste to move it."); };
+    const onPaste = (e) => { if (!isGrid()) return; const t = e.clipboardData.getData("text/plain"); if (!t) return; e.preventDefault(); pasteText(t); };
+    document.addEventListener("copy", onCopy); document.addEventListener("cut", onCut); document.addEventListener("paste", onPaste);
+    return () => { document.removeEventListener("copy", onCopy); document.removeEventListener("cut", onCut); document.removeEventListener("paste", onPaste); };
+  });
+
+  /* ----- quick stats ----- */
+  const stats = useMemo(() => {
+    const nums = []; let count = 0; const cap = 60000; let n = 0;
+    for (let r = rng.r1; r <= rng.r2 && n < cap; r++) { if (hidden && hidden.has(r)) continue; for (let c = rng.c1; c <= rng.c2 && n < cap; c++, n++) { const v = values.get(A(r, c)); if (v === undefined || v === null || v === "" || isSpark(v)) continue; count++; if (typeof v === "number") nums.push(v); } }
+    if (!nums.length) return { count };
+    const sum = nums.reduce((a, b) => a + b, 0); return { count, sum, avg: sum / nums.length, min: Math.min(...nums), max: Math.max(...nums), n: nums.length };
+  }, [values, rng.r1, rng.r2, rng.c1, rng.c2, hidden]);
+
+  /* ----- render helpers ----- */
+  const editorEl = edit && edit.sid === sheet.id ? (edit.src === "cell" ? (
+    <input ref={cellEdRef} autoFocus id="cell-editor" aria-label={"Edit " + A(edit.r, edit.c)} value={edit.text} spellCheck={false}
+      onChange={(e) => setEditText(e.target.value, e.target.selectionStart)} onKeyDown={editorKey} onKeyUp={trackCaret} onClick={trackCaret}
+      onFocus={(e) => { const l = e.target.value.length; try { e.target.setSelectionRange(l, l); } catch (er) { /* ignore */ } }}
+      className={"absolute left-0 top-0 z-30 h-full bg-white px-1.5 text-[13px] text-slate-900 outline-none ring-2 ring-amber-600 dark:bg-slate-800 dark:text-white " + (isFormula(edit.text) ? "font-mono text-[12.5px]" : "")}
+      style={{ width: Math.max(sheet.colW[edit.c] || DEFAULT_W, Math.min(560, edit.text.length * 7.6 + 24)) }} />
+  ) : <span className="truncate font-mono text-[12px] text-sky-700 dark:text-sky-300">{edit.text}</span>) : null;
+  const nameEntry = Object.entries(wb.names).find(([, d]) => d.sheet === sheet.id && d.ref === activeAddr);
+  const fmtStat = (v) => formatValue(v, activeStyle.fmt || (Math.abs(v) >= 1e5 ? "num" : undefined), activeStyle.fmt ? undefined : Math.abs(v) < 1 && v !== 0 ? 4 : undefined);
+  const isNumericLiteral = activeCell && !isFormula(activeCell.v) && typeof parseLiteral(activeCell.v) === "number";
+  const fileMenu = (e) => { const r = e.currentTarget.getBoundingClientRect(); setMenu({ x: r.left, y: r.bottom + 4, items: [
+    { header: "Import" }, { label: "Import CSV / TSV / JSON / XLSX…", icon: Upload, run: () => fileRef.current && fileRef.current.click() },
+    { header: "Export" }, { label: "Excel workbook (.xlsx, all sheets)", icon: FileSpreadsheet, run: () => exportAs("xlsx") }, { label: "CSV (" + sheet.name + ")", icon: FileText, run: () => exportAs("csv") }, { label: "JSON (workbook backup)", icon: FileJson, run: () => exportAs("json") }, "-",
+    { label: "New blank workbook", icon: FilePlus2, run: () => runAction("wb:new") }, { label: "Reload Hospitality Minds sample", icon: RotateCcw, run: () => runAction("wb:sample") },
+    customLogo ? { label: "Remove uploaded logo", icon: ImageIcon, run: () => { setCustomLogo(null); LS.del("hmsheets.logo"); } } : null,
+  ] }); };
+  const colorMenu = (e, kind) => { const r = e.currentTarget.getBoundingClientRect(); const list = kind === "text" ? TEXT_SWATCH : FILL_SWATCH; setMenu({ x: r.left, y: r.bottom + 4, items: [{ header: kind === "text" ? "Text colour" : "Fill colour" }, ...list.map(([k, label, cls]) => ({ label, icon: () => <span className={"inline-block h-3.5 w-3.5 rounded-sm border border-slate-300 dark:border-slate-600 " + cls} />, run: () => styleSel((s) => ({ ...s, [kind === "text" ? "c" : "bg"]: k || undefined })) }))] }); };
+  const typeMenu = (e) => { const r = e.currentTarget.getBoundingClientRect(); setMenu({ x: r.left, y: r.bottom + 4, items: [{ header: "Smart cell type" }, { label: "Checkbox", icon: CheckSquare, run: () => setType("checkbox") }, { label: "Status pill", icon: Tag, run: () => setType("status") }, { label: "Progress bar", icon: Gauge, run: () => setType("progress") }, { label: "Live slider…", icon: SlidersHorizontal, run: () => sliderFor(sel.ar, sel.ac) }, "-", { label: "Plain cell", icon: Type, run: () => setType(null) }] }); };
+  const tabMenu = (e, s) => { e.preventDefault(); setMenu({ x: e.clientX, y: e.clientY - 120, items: [{ label: "Rename", icon: Pencil, run: () => setTabEdit({ id: s.id, name: s.name }) }, { label: "Duplicate", icon: Copy, run: () => duplicateSheet(s.id) }, { label: "Delete", icon: Trash2, disabled: wb.sheets.length < 2, run: () => setModal({ type: "confirm", title: `Delete "${s.name}"?`, body: "Formulas on other sheets that point here will show #REF!. Undo (Ctrl+Z) restores it.", confirm: "Delete sheet", danger: true, run: () => deleteSheet(s.id) }) }] }); };
+
+  const drawerOpen = (t) => drawer === t;
+  const toggleDrawer = (t) => setDrawer((d) => (d === t ? null : t));
+  const statusDot = saveState === "saved" ? "bg-emerald-500" : saveState === "saving" ? "bg-amber-400" : "bg-rose-500";
+
+  return (
+    <div className={(dark ? "dark " : "") + "h-full"}>
+      <div className="flex h-full flex-col bg-slate-50 font-sans text-slate-900 dark:bg-slate-950 dark:text-slate-100"
+        onDragOver={(e) => { if (e.dataTransfer && Array.from(e.dataTransfer.types || []).includes("Files")) { e.preventDefault(); setDragOver(true); } }}
+        onDragLeave={(e) => { if (e.target === e.currentTarget) setDragOver(false); }}
+        onDrop={(e) => { if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) { e.preventDefault(); setDragOver(false); importFiles(e.dataTransfer.files); } }}>
+
+        {/* zone 1: slim top bar */}
+        <header className="hm-gutter flex items-center gap-2 border-b border-slate-200 bg-white py-1.5 dark:border-slate-800 dark:bg-slate-950">
+          <BrandLogo dark={dark} customLogo={customLogo} onUpload={uploadLogo} compact />
+          <input id="wb-title" aria-label="Workbook title" value={wb.title} onChange={(e) => commit((w) => ({ ...w, title: e.target.value }), { noHistory: true })} className="hidden h-8 w-[230px] min-w-0 truncate rounded-md border border-transparent bg-transparent px-2 font-display text-[14px] font-bold text-slate-800 outline-none hover:border-slate-200 focus:border-amber-500 dark:text-slate-100 dark:hover:border-slate-700 lg:block" />
+          <div className="relative mx-auto flex min-w-[112px] max-w-[480px] flex-1 items-center">
+            <button type="button" onClick={() => setPalette({ q: "" })} className="flex h-9 w-full min-w-0 items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 text-left text-[13px] text-slate-500 hover:border-amber-400 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-400" aria-label="Search anything, Ctrl+K">
+              <Search size={15} className="shrink-0 text-amber-600 dark:text-amber-400" /><span className="truncate">Search anything (English / Hinglish)…</span>
+              <kbd className="ml-auto hidden shrink-0 rounded border border-slate-300 bg-white px-1.5 text-[10.5px] text-slate-500 dark:border-slate-600 dark:bg-slate-800 sm:inline">Ctrl+K</kbd>
+            </button>
+            {voice.kind ? <button type="button" onClick={startVoice} className={"absolute right-[72px] hidden h-7 w-7 items-center justify-center rounded-md sm:inline-flex " + (voice.listening ? "bg-rose-600 text-white" : "text-slate-500 hover:bg-slate-200 dark:hover:bg-slate-800")} title={voice.listening ? "Listening…" : "Speak a command (English / Hinglish)"} aria-label="Voice search">{voice.listening ? <MicOff size={14} /> : <Mic size={14} />}</button> : null}
+          </div>
+          <div className="flex min-w-0 items-center gap-0.5 overflow-x-auto hm-scroll">
+            <IconBtn icon={Undo2} label="Undo" kbd="Ctrl+Z" onClick={undo} disabled={!hist.current.past.length} />
+            <IconBtn icon={Redo2} label="Redo" kbd="Ctrl+Y" onClick={redo} disabled={!hist.current.future.length} />
+            <IconBtn icon={Download} label="Import / Export" onClick={fileMenu}><span className="hidden xl:inline">File</span><ChevronDown size={12} /></IconBtn>
+            <Divider />
+            <IconBtn icon={Bot} label="Copilot" active={drawerOpen("copilot")} onClick={() => toggleDrawer("copilot")}><span className="hidden xl:inline">Copilot</span></IconBtn>
+            <IconBtn icon={Table2} label="Pivot" active={drawerOpen("pivot")} onClick={() => toggleDrawer("pivot")}><span className="hidden xl:inline">Pivot</span></IconBtn>
+            <IconBtn icon={BarChart3} label="Charts" active={drawerOpen("charts")} onClick={() => toggleDrawer("charts")}><span className="hidden xl:inline">Charts</span></IconBtn>
+            <IconBtn icon={MessageCircle} label="WhatsApp Summary" onClick={openWhatsApp}><span className="hidden xl:inline">WhatsApp</span></IconBtn>
+            <IconBtn icon={dark ? Sun : Moon} label={dark ? "Light mode" : "Dark mode"} onClick={() => setDark((d) => !d)} />
+          </div>
+        </header>
+
+        {/* formatting & power strip */}
+        <div className="hm-gutter flex items-center gap-0.5 overflow-x-auto border-b border-slate-200 bg-white py-1 dark:border-slate-800 dark:bg-slate-950 hm-scroll" role="toolbar" aria-label="Formatting">
+          <IconBtn icon={Bold} label="Bold" kbd="Ctrl+B" active={!!activeStyle.b} onClick={() => toggleStyle("b")} />
+          <IconBtn icon={Italic} label="Italic" kbd="Ctrl+I" active={!!activeStyle.i} onClick={() => toggleStyle("i")} />
+          <IconBtn icon={AlignLeft} label="Align left" active={activeStyle.al === "l"} onClick={() => styleSel((s) => ({ ...s, al: s.al === "l" ? undefined : "l" }))} />
+          <IconBtn icon={AlignCenter} label="Align centre" active={activeStyle.al === "c"} onClick={() => styleSel((s) => ({ ...s, al: s.al === "c" ? undefined : "c" }))} />
+          <IconBtn icon={AlignRight} label="Align right" active={activeStyle.al === "r"} onClick={() => styleSel((s) => ({ ...s, al: s.al === "r" ? undefined : "r" }))} />
+          <IconBtn icon={Palette} label="Text colour" onClick={(e) => colorMenu(e, "text")} />
+          <IconBtn icon={PaintBucket} label="Fill colour" onClick={(e) => colorMenu(e, "fill")} />
+          <Divider />
+          <IconBtn icon={IndianRupee} label="₹ Indian format (Lakh/Crore grouping)" active={activeStyle.fmt === "inr"} onClick={() => setFmt("inr")} />
+          <IconBtn label="₹ Lakh / Crore short" active={activeStyle.fmt === "lakh"} onClick={() => setFmt("lakh")}><span className="text-[11.5px] font-bold">L/Cr</span></IconBtn>
+          <IconBtn icon={DollarSign} label="US Dollar format" active={activeStyle.fmt === "usd"} onClick={() => setFmt("usd")} />
+          <IconBtn icon={Percent} label="Percent format" active={activeStyle.fmt === "pct"} onClick={() => setFmt("pct")} />
+          <IconBtn icon={CheckSquare} label="Smart cell type" active={!!activeStyle.type} onClick={typeMenu}><ChevronDown size={12} /></IconBtn>
+          <Divider />
+          <IconBtn icon={Snowflake} label={sheet.freezeRow ? "Unfreeze top row" : "Freeze top row"} active={sheet.freezeRow} onClick={() => runAction("freeze:row")} />
+          <IconBtn icon={Highlighter} label="Conditional formatting" onClick={() => setModal({ type: "cf" })} />
+          <IconBtn icon={ArrowDownAZ} label="Sort small to big" onClick={() => doSort("asc")} />
+          <IconBtn icon={CopyMinus} label="Remove duplicates" onClick={doDedupe} />
+          <Divider />
+          <span className="ml-auto" />
+          <IconBtn icon={SlidersHorizontal} label="What-If sliders" active={drawerOpen("whatif")} onClick={() => toggleDrawer("whatif")}><span className="hidden lg:inline">What-If</span></IconBtn>
+          <IconBtn icon={Target} label="Goal Seek" onClick={() => runAction("goalseek")}><span className="hidden lg:inline">Goal Seek</span></IconBtn>
+          <IconBtn icon={ShieldCheck} label="Smart Audit" active={drawerOpen("audit")} onClick={() => { setAuditTick((t) => t + 1); toggleDrawer("audit"); }}><span className="hidden lg:inline">Audit</span></IconBtn>
+          <IconBtn icon={History} label="Snapshots" active={drawerOpen("snapshots")} onClick={() => toggleDrawer("snapshots")}><span className="hidden lg:inline">Snapshots</span></IconBtn>
+          <IconBtn icon={GitCompare} label="Diff vs checkpoint" active={!!diffId} onClick={() => runAction("diff")} />
+          <IconBtn icon={Presentation} label="Present / Boss Mode" tone="gold" onClick={() => runAction("present")}><span className="hidden sm:inline">Present</span></IconBtn>
+        </div>
+
+        {/* zone 2: smart formula bar */}
+        <div className="hm-gutter relative flex items-center gap-2 border-b border-slate-200 bg-slate-50 py-1.5 dark:border-slate-800 dark:bg-slate-900">
+          <input id="addr-box" aria-label="Cell address or name" key={activeAddr + rng.r2 + rng.c2} defaultValue={rangeA1(rng)} onKeyDown={(e) => { if (e.key === "Enter") { const t = parseTargetRef(wb, e.target.value, sheet.id); if (t) jump(t.sid, t.addr); else toast("Not a cell address or name.", "warn"); } }} className="h-8 w-[84px] shrink-0 rounded-md border border-slate-300 bg-white px-2 text-center font-mono text-[12.5px] font-semibold text-slate-800 outline-none focus:border-amber-500 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100" />
+          <button type="button" onClick={() => setModal({ type: "name" })} className={"inline-flex h-8 shrink-0 items-center gap-1 rounded-md px-2 text-[12px] font-semibold " + (nameEntry ? "bg-amber-100 text-amber-900 ring-1 ring-amber-300 dark:bg-amber-500/15 dark:text-amber-200 dark:ring-amber-500/40" : "text-slate-400 hover:bg-slate-200 hover:text-slate-700 dark:hover:bg-slate-800")} title="Named Variable for this cell">
+            <Tag size={13} />{nameEntry ? nameEntry[0] : <span className="hidden sm:inline">Name</span>}
+          </button>
+          <span className="shrink-0 font-serif text-[15px] italic text-slate-400">fx</span>
+          <div className="relative min-w-0 flex-1">
+            <input ref={barRef} id="formula-bar" aria-label="Formula bar" spellCheck={false}
+              value={edit && edit.sid === sheet.id ? edit.text : String(activeRaw)}
+              onFocus={() => { if (!edit) startEdit(sel.ar, sel.ac, String(activeRaw), "bar", "edit"); else if (edit.src !== "bar") setEdit((e) => ({ ...e, src: "bar" })); }}
+              onChange={(e) => { if (!edit) startEdit(sel.ar, sel.ac, e.target.value, "bar", "edit"); else setEditText(e.target.value, e.target.selectionStart); }}
+              onKeyDown={editorKey} onKeyUp={trackCaret} onClick={trackCaret}
+              className="h-8 w-full rounded-md border border-slate-300 bg-white px-2.5 font-mono text-[12.5px] text-slate-900 outline-none focus:border-amber-500 focus:ring-2 focus:ring-amber-500/20 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100" />
+            {edit && (suggestions.length || signature || editRefs.length) ? (
+              <div className="absolute left-0 top-[36px] z-[60] w-full max-w-[560px] overflow-hidden rounded-lg border border-slate-200 bg-white shadow-xl dark:border-slate-700 dark:bg-slate-900">
+                {signature ? <div className="border-b border-slate-100 bg-slate-50 px-3 py-1.5 font-mono text-[11.5px] text-slate-600 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-300">{signature}</div> : null}
+                {suggestions.map((s, i) => <button key={s.kind + s.name} type="button" onMouseDown={(e) => { e.preventDefault(); applySuggestion(s); }} className={"flex w-full items-baseline gap-2 px-3 py-1.5 text-left " + (i === acIdx ? "bg-amber-50 dark:bg-slate-800" : "")}><span className={"font-mono text-[12.5px] font-semibold " + (s.kind === "name" ? "text-amber-700 dark:text-amber-400" : "text-sky-800 dark:text-sky-300")}>{s.name}</span><span className="truncate text-[11.5px] text-slate-500">{s.doc}</span></button>)}
+                {editRefs.length ? <div className="flex flex-wrap gap-1.5 border-t border-slate-100 px-3 py-1.5 dark:border-slate-800">{editRefs.map((r, i) => <span key={i} className="rounded px-1.5 py-0.5 font-mono text-[11px] font-semibold text-white" style={{ background: r.color }}>{r.text}</span>)}</div> : null}
+              </div>) : null}
+          </div>
+          <IconBtn icon={ScanEye} label="Formula X-Ray" active={xray} onClick={() => setXray((x) => !x)}><span className="hidden md:inline">X-Ray</span></IconBtn>
+        </div>
+        {xray && xrInfo ? <XRayPanel wb={wb} engine={engine} sid={sheet.id} addr={activeAddr} raw={String(activeRaw)} prec={xrInfo.prec} deps={xrInfo.deps} graph={graph} onJump={jump} onClose={() => setXray(false)} /> : null}
+
+        {/* zone 3: grid + drawer */}
+        <div className="relative flex min-h-0 flex-1">
+          <div className="flex min-w-0 flex-1 flex-col">
+            <Grid sheet={sheet} comp={comp} sel={sel} editing={edit && edit.sid === sheet.id ? edit : null} editor={editorEl} hlMap={hlMap} xrMap={xrInfo ? xrInfo.map : null} cfMap={cfMap} diffMap={diffMap} hidden={hidden} api={api} gridRef={gridRef} scrollRef={scrollRef} onKeyDown={gridKey} fillPreview={fillPreview} dark={dark} />
+            {chartDock === "bottom" && (sheet.charts || []).length ? (
+              <div className="flex max-h-[300px] shrink-0 gap-3 overflow-x-auto border-t border-slate-200 bg-slate-50 p-3 dark:border-slate-800 dark:bg-slate-950 hm-scroll">
+                {sheet.charts.map((ch) => <div key={ch.id} className="w-[380px] shrink-0"><ChartCard sheet={sheet} comp={comp} chart={ch} dark={dark} height={190} onUpdate={(p) => updSheet((s) => ({ ...s, charts: s.charts.map((c) => (c.id === ch.id ? { ...c, ...p } : c)) }))} onDelete={() => updSheet((s) => ({ ...s, charts: s.charts.filter((c) => c.id !== ch.id) }))} /></div>)}
+                <button type="button" onClick={() => setChartDock("side")} className="shrink-0 self-start rounded-md p-2 text-slate-400 hover:bg-slate-200 dark:hover:bg-slate-800" title="Move charts to side panel"><PanelRight size={16} /></button>
+              </div>) : null}
+          </div>
+          {drawer ? (
+            <div className="absolute inset-0 z-40 md:static md:z-auto">
+              <Drawer tab={drawer} setTab={setDrawer} onClose={() => setDrawer(null)}>
+                {drawer === "copilot" ? <CopilotPanelHost key="copilot" sheet={sheet} comp={comp} engine={engine} wb={wb} activeAddr={activeAddr} trigger={copilotTrigger} onInsert={(f) => { writeRaw(sheet.id, sel.ar, sel.ac, f); toast("Formula inserted at " + activeAddr + "."); }} onRunAction={runAction} /> : null}
+                {drawer === "pivot" ? <PivotPanel key={sheet.id} sheet={sheet} comp={comp} onInsertSheet={(name, cells) => { addSheet(name, cells); toast("Pivot inserted as a new sheet."); }} /> : null}
+                {drawer === "charts" ? <ChartsPanel sheet={sheet} comp={comp} dark={dark} selRange={rangeA1(rng)} onAdd={addChart} dock={chartDock} setDock={setChartDock} onUpdate={(id, p) => updSheet((s) => ({ ...s, charts: s.charts.map((c) => (c.id === id ? { ...c, ...p } : c)) }), { noHistory: !!p.title })} onDelete={(id) => updSheet((s) => ({ ...s, charts: s.charts.filter((c) => c.id !== id) }))} /> : null}
+                {drawer === "whatif" ? <WhatIfPanel wb={wb} engine={engine} graph={graph} activeIsNumeric={!!isNumericLiteral} onConvertActive={() => sliderFor(sel.ar, sel.ac)} onJump={jump} onSlideStart={() => pushHistory()} onSlide={(sid, addr, v) => commit((w) => mapSheet(w, sid, (s) => patchCells(s, { [addr]: { v: String(v) } })), { noHistory: true })} onRemove={(sid, addr) => commit((w) => mapSheet(w, sid, (s) => { const sl = { ...s.sliders }; delete sl[addr]; return { ...s, sliders: sl }; }))} /> : null}
+                {drawer === "audit" ? <AuditPanel issues={auditIssues} ranAt={"at " + auditAt} onJump={jump} onFix={fixIssue} onRescan={() => setAuditTick((t) => t + 1)} /> : null}
+                {drawer === "snapshots" ? <SnapshotsPanel wb={wb} diffId={diffId} setDiffId={setDiffId} onSave={saveSnapshot} onRestore={restoreSnapshot} onDelete={(id) => { commit((w) => ({ ...w, snapshots: w.snapshots.filter((s) => s.id !== id) })); if (diffId === id) setDiffId(null); }} activeSheetId={sheet.id} /> : null}
+              </Drawer>
+            </div>) : null}
+          {dragOver ? <div className="pointer-events-none absolute inset-3 z-50 flex items-center justify-center rounded-xl border-2 border-dashed border-amber-500 bg-amber-50/80 text-[15px] font-semibold text-amber-900 dark:bg-slate-900/80 dark:text-amber-200">Drop CSV, TSV, JSON or XLSX to import</div> : null}
+        </div>
+
+        {/* zone 4: bottom bar */}
+        <footer className="hm-gutter flex items-center gap-2 border-t border-slate-200 bg-white py-1 dark:border-slate-800 dark:bg-slate-950">
+          <div className="flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto hm-scroll">
+            {wb.sheets.map((s) => tabEdit && tabEdit.id === s.id ? (
+              <input key={s.id} autoFocus id={"tab-rename-" + s.id} aria-label="Sheet name" value={tabEdit.name} onChange={(e) => setTabEdit({ ...tabEdit, name: e.target.value })} onBlur={() => { renameSheet(s.id, tabEdit.name); setTabEdit(null); }} onKeyDown={(e) => { if (e.key === "Enter") e.currentTarget.blur(); if (e.key === "Escape") setTabEdit(null); }} className="h-7 w-40 shrink-0 rounded-md border border-amber-500 bg-white px-2 text-[12.5px] outline-none dark:bg-slate-800" />
+            ) : (
+              <button key={s.id} type="button" onClick={() => { if (edit) commitEdit(0, 0); setActiveId(s.id); }} onDoubleClick={() => setTabEdit({ id: s.id, name: s.name })} onContextMenu={(e) => tabMenu(e, s)}
+                className={"inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md px-3 text-[12.5px] font-semibold " + (s.id === sheet.id ? "bg-slate-900 text-white dark:bg-amber-500 dark:text-slate-950" : "text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800")}>{s.name}
+                {s.id === sheet.id ? <span onClick={(e) => { e.stopPropagation(); tabMenu(e, s); }} className="-mr-1 rounded p-0.5 opacity-70 hover:opacity-100" role="button" aria-label="Sheet options"><ChevronDown size={12} /></span> : null}
+              </button>))}
+            <IconBtn icon={Plus} label="Add sheet" onClick={() => addSheet()} />
+            {sheet.filter ? <button type="button" onClick={() => runAction("filter:clear")} className="ml-1 inline-flex h-6 shrink-0 items-center gap-1 rounded-full bg-amber-100 px-2 text-[11.5px] font-semibold text-amber-900 dark:bg-amber-500/20 dark:text-amber-200"><Filter size={11} /> {colName(sheet.filter.c)} {sheet.filter.op === "neq" ? "≠" : "="} {sheet.filter.v} <X size={11} /></button> : null}
+            {diffId && snap ? <button type="button" onClick={() => setDiffId(null)} className="ml-1 inline-flex h-6 shrink-0 items-center gap-1 rounded-full bg-sky-100 px-2 text-[11.5px] font-semibold text-sky-900 dark:bg-sky-500/20 dark:text-sky-200"><GitCompare size={11} /> Diff: {snap.name} ({diffMap ? diffMap.size : 0}) <X size={11} /></button> : null}
+          </div>
+          <div className="flex shrink-0 items-center gap-1 text-[12px] tabular-nums">
+            {stats.n ? [["Sum", stats.sum], ["Avg", stats.avg], ["Min", stats.min], ["Max", stats.max]].map(([l, v]) => <button key={l} type="button" onClick={() => { copyText(plainNumber(v)); toast(l + " copied: " + plainNumber(v)); }} title={"Copy " + l} className="hidden rounded px-1.5 py-0.5 text-slate-500 hover:bg-amber-50 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-white md:inline"><span className="text-slate-400">{l}</span> <span className="font-semibold text-slate-700 dark:text-slate-200">{fmtStat(v)}</span></button>) : null}
+            <button type="button" onClick={() => { copyText(String(stats.count)); toast("Count copied: " + stats.count); }} className="rounded px-1.5 py-0.5 text-slate-500 hover:bg-amber-50 dark:text-slate-400 dark:hover:bg-slate-800"><span className="text-slate-400">Count</span> <span className="font-semibold text-slate-700 dark:text-slate-200">{stats.count}</span></button>
+            <span className={"ml-1 h-2 w-2 rounded-full " + statusDot} title={saveState === "saved" ? "Saved in this browser" : saveState === "saving" ? "Saving…" : "Browser storage is blocked. Export to keep your work."} />
+          </div>
+        </footer>
+      </div>
+
+      <input ref={fileRef} id="file-import" type="file" accept=".csv,.tsv,.txt,.json,.xlsx,.xls,.xlsm,.ods" multiple className="hidden" onChange={(e) => { importFiles(e.target.files); e.target.value = ""; }} />
+      {palette ? <CommandPalette initialQuery={palette.q} onClose={() => { setPalette(null); setTimeout(focusGrid, 0); }} onRun={runAction} customWords={customWords} setCustomWords={setCustomWords} /> : null}
+      {menu ? <Menu x={menu.x} y={menu.y} items={menu.items} onClose={() => setMenu(null)} /> : null}
+      {modal && modal.type === "goalseek" ? <GoalSeekModal wb={wb} sid={sheet.id} defaults={modal.defaults} onClose={() => setModal(null)} onApply={(sid, addr, x) => { commit((w) => mapSheet(w, sid, (s) => patchCells(s, { [addr]: { v: String(+x.toPrecision(12)) } }))); toast("Goal Seek applied to " + addr + "."); }} /> : null}
+      {modal && modal.type === "slider" ? <SliderModal addr={modal.addr} value={modal.value} fmt={modal.fmt} existing={modal.existing} onClose={() => setModal(null)} onSave={(cfg) => { const a = modal.addr; updSheet((s) => ({ ...s, sliders: { ...s.sliders, [a]: cfg } })); setDrawer("whatif"); toast("Live slider ready on " + a + ". Drag it in the cell or in the What-If panel."); }} /> : null}
+      {modal && modal.type === "cf" ? <CFModal sheet={sheet} range={rangeA1(rng)} onClose={() => setModal(null)} onAdd={(rule) => { updSheet((s) => ({ ...s, cf: [...(s.cf || []), rule] })); toast("Rule added to " + rule.range + "."); }} onDelete={(id) => updSheet((s) => ({ ...s, cf: s.cf.filter((r) => r.id !== id) }))} /> : null}
+      {modal && modal.type === "find" ? <FindModal wb={wb} sid={sheet.id} onClose={() => setModal(null)} onJump={jump} onReplace={(f, r, mc, all) => { let n = 0; const re = new RegExp(f.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), mc ? "g" : "gi"); commit((w) => ({ ...w, sheets: w.sheets.map((s) => { if (!all && s.id !== sheet.id) return s; const cells = {}; for (const [a, cell] of Object.entries(s.cells)) { const t = String(cell.v ?? ""); if (re.test(t)) { re.lastIndex = 0; n++; cells[a] = { ...cell, v: t.replace(re, r) }; } else cells[a] = cell; re.lastIndex = 0; } return { ...s, cells }; }) })); toast(`Replaced in ${n} cell${n === 1 ? "" : "s"}.`); }} /> : null}
+      {modal && modal.type === "validation" ? <ValidationModal range={rangeA1(rng)} current={sheet.validation[activeAddr]} onClose={() => setModal(null)} onClear={() => { updSheet((s) => { const v = { ...s.validation }; forSel((r, c, a) => { delete v[a]; }); return { ...s, validation: v }; }); setModal(null); }} onSave={(list) => { updSheet((s) => { const v = { ...s.validation }; forSel((r, c, a) => { v[a] = list; }); return { ...s, validation: v }; }); toast("Dropdown added to " + rangeA1(rng) + "."); }} /> : null}
+      {modal && modal.type === "split" ? <SplitModal sample={modal.sample} onClose={() => setModal(null)} onApply={doSplit} /> : null}
+      {modal && modal.type === "whatsapp" ? <WhatsAppModal text={modal.text} onClose={() => setModal(null)} onCopy={() => { copyText(modal.text).then((ok) => toast(ok ? "Copied. Paste it into WhatsApp." : "Copy was blocked. Select the text on the right and copy it.", ok ? undefined : "warn")); }} /> : null}
+      {modal && modal.type === "confirm" ? <ConfirmModal title={modal.title} body={modal.body} confirm={modal.confirm} danger={modal.danger} onConfirm={modal.run} onClose={() => setModal(null)} /> : null}
+      {modal && modal.type === "name" ? <NameModal addr={activeAddr} current={nameEntry ? nameEntry[0] : ""} existing={Object.keys(wb.names)} onClose={() => setModal(null)}
+        onSave={(n) => { commit((w) => { const names = { ...w.names }; if (nameEntry && nameEntry[0] !== n) { delete names[nameEntry[0]]; } names[n] = { sheet: sheet.id, ref: activeAddr }; let sheets = w.sheets; if (nameEntry && nameEntry[0] !== n) { const old = nameEntry[0]; const re = new RegExp("(^|[^A-Za-z0-9_.!'])" + old + "(?![A-Za-z0-9_.(!])", "gi"); sheets = w.sheets.map((s) => { const cells = {}; for (const [a, cell] of Object.entries(s.cells)) cells[a] = isFormula(cell.v) && re.test(cell.v) ? (re.lastIndex = 0, { ...cell, v: cell.v.replace(re, (m, p) => p + n) }) : cell; re.lastIndex = 0; return { ...s, cells }; }); } return { ...w, names, sheets }; }); toast(`${activeAddr} is now ${n}. Use it in formulas.`); }}
+        onRemove={() => { commit((w) => { const names = { ...w.names }; delete names[nameEntry[0]]; return { ...w, names }; }); toast("Name removed. Formulas using it will show #NAME?.", "warn"); }} /> : null}
+      {present ? <PresentMode wb={wb} engine={engine} dark={dark} customLogo={customLogo} startSheet={sheet.id} onExit={() => { setPresent(false); setTimeout(focusGrid, 0); }} onExportHtml={exportReport} /> : null}
+      <div className="pointer-events-none fixed inset-x-0 bottom-12 z-[100] flex flex-col items-center gap-2 px-4" aria-live="polite">
+        {toasts.map((t) => <div key={t.id} className={"pointer-events-auto max-w-md rounded-lg px-3.5 py-2 text-[12.5px] font-medium shadow-lg " + (t.tone === "warn" ? "bg-amber-600 text-white" : "bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900")}>{t.msg}</div>)}
+      </div>
+    </div>
+  );
+}
+function CopilotPanelHost({ trigger, ...props }) {
+  const ref = useRef(null);
+  return <CopilotWithTrigger trigger={trigger} {...props} innerRef={ref} />;
+}
+function CopilotWithTrigger({ trigger, innerRef, ...props }) {
+  const [seen, setSeen] = useState(trigger ? trigger.n : 0);
+  const [pending, setPending] = useState(trigger && trigger.n ? trigger.text : null);
+  useEffect(() => { if (trigger && trigger.n !== seen) { setSeen(trigger.n); setPending(trigger.text); } }, [trigger, seen]);
+  return <CopilotPanel {...props} autoAsk={pending} onAutoAsked={() => setPending(null)} />;
+}
+
+const rootEl = document.getElementById("root");
+createRoot(rootEl).render(<App />);

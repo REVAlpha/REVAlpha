@@ -1,0 +1,32 @@
+/* HM Sheets — hospitality-executive palette: crisp white grid, deep slate chrome, warm gold accents.
+   Layout: four stacked zones (top bar, formula bar, grid + drawer, sheet/stat bar) filling one screen. */
+:root { --bg: #f8fafc; --fg: #0f172a; --gold: #c39a3e; --slate: #1e293b; --line: #e2e8f0; }
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) { --bg: #020617; --fg: #e2e8f0; --gold: #e2c27d; --slate: #0f172a; --line: #1e293b; color-scheme: dark; } }
+:root[data-theme="dark"] { --bg: #020617; --fg: #e2e8f0; --gold: #e2c27d; --slate: #0f172a; --line: #1e293b; color-scheme: dark; }
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+html, body { height: 100%; }
+body { background: var(--bg); color: var(--fg); overflow: hidden; }
+#root { height: 100%; }
+.dark { color-scheme: dark; }
+.hm-gutter { padding-left: max(12px, env(safe-area-inset-left, 0px)); padding-right: max(12px, env(safe-area-inset-right, 0px)); }
+.hm-scroll { scrollbar-width: thin; scrollbar-color: #cbd5e1 transparent; }
+.dark .hm-scroll { scrollbar-color: #334155 transparent; }
+.hm-scroll::-webkit-scrollbar { width: 10px; height: 10px; }
+.hm-scroll::-webkit-scrollbar-thumb { background: #cbd5e1; border-radius: 8px; border: 2px solid transparent; background-clip: padding-box; }
+.dark .hm-scroll::-webkit-scrollbar-thumb { background: #334155; background-clip: padding-box; }
+.hm-range { -webkit-appearance: none; appearance: none; height: 16px; background: transparent; cursor: pointer; }
+.hm-range::-webkit-slider-runnable-track { height: 4px; border-radius: 4px; background: linear-gradient(90deg, #c39a3e, #e2c27d); }
+.hm-range::-moz-range-track { height: 4px; border-radius: 4px; background: linear-gradient(90deg, #c39a3e, #e2c27d); }
+.hm-range::-webkit-slider-thumb { -webkit-appearance: none; margin-top: -5px; width: 14px; height: 14px; border-radius: 50%; background: #fff; border: 2px solid #b7791f; box-shadow: 0 1px 3px rgba(15,23,42,.3); }
+.hm-range::-moz-range-thumb { width: 12px; height: 12px; border-radius: 50%; background: #fff; border: 2px solid #b7791f; }
+.hm-range:focus-visible { outline: 2px solid #c39a3e; outline-offset: 2px; }
+td, th { font-variant-numeric: tabular-nums; }
+:focus-visible { outline-color: #c39a3e; }
+@media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
+@media print {
+  body { overflow: visible; background: #fff; }
+  .no-print { display: none !important; }
+  .hm-report { max-width: none; padding: 0 !important; }
+}
