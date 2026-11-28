@@ -46,6 +46,7 @@ function App() {
   const [, setTick] = useState(0);
 
   const gridRef = useRef(null); const scrollRef = useRef(null); const barRef = useRef(null); const cellEdRef = useRef(null); const fileRef = useRef(null);
+  const pendingEdit = useRef(false);
   const drag = useRef(null); const clip = useRef(null); const pendingScroll = useRef(true); const dictRef = useRef(null); const srRef = useRef(null);
 
   const sheet = wb.sheets.find((s) => s.id === activeId) || wb.sheets[0];
@@ -166,7 +167,7 @@ function App() {
   const nextVisibleRow = (r, dir) => { let n = r + dir; while (hidden && hidden.has(n) && n > 0 && n < sheet.rows - 1) n += dir; return Math.max(0, Math.min(sheet.rows - 1, n)); };
 
   /* ----- editing ----- */
-  const startEdit = (r, c, text, src, mode) => { setAcOff(false); setAcIdx(0); setEdit({ r, c, text, src, mode: mode || "edit", orig: (sheet.cells[A(r, c)] || {}).v ?? "", caret: text.length, sid: sheet.id }); };
+  const startEdit = (r, c, text, src, mode) => { pendingEdit.current = src === "cell"; setAcOff(false); setAcIdx(0); setEdit({ r, c, text, src, mode: mode || "edit", orig: (sheet.cells[A(r, c)] || {}).v ?? "", caret: text.length, sid: sheet.id }); };
   const writeRaw = (sid, r, c, text, opts) => {
     const sh = wbRef.current.sheets.find((s) => s.id === sid); const cur = sh.cells[A(r, c)]; const n = normalizeTyped(text, cur && cur.s);
     const list = sh.validation && sh.validation[A(r, c)];
@@ -174,13 +175,13 @@ function App() {
     commit((w) => mapSheet(w, sid, (s) => patchCells(s, { [A(r, c)]: { v: n.v, s: n.s } })), opts);
   };
   const commitEdit = (dr, dc) => {
-    const e = edit; if (!e) return;
+    pendingEdit.current = false; const e = edit; if (!e) return;
     if (e.text !== e.orig) writeRaw(e.sid, e.r, e.c, e.text);
     setEdit(null);
     if (dr || dc) { const r = dr ? nextVisibleRow(e.r, dr) : e.r; const c = Math.max(0, Math.min(sheet.cols - 1, e.c + dc)); select(r, c); }
-    setTimeout(focusGrid, 0);
+    if (e.src === "cell" || document.activeElement === barRef.current) focusGrid();
   };
-  const cancelEdit = () => { setEdit(null); setTimeout(focusGrid, 0); };
+  const cancelEdit = () => { pendingEdit.current = false; setEdit(null); focusGrid(); };
   const setEditText = (text, caret) => setEdit((e) => (e ? { ...e, text, caret: caret ?? text.length } : e));
   const insertable = (text, caret) => { if (!isFormula(text)) return false; const before = text.slice(0, caret ?? text.length).trimEnd(); return /[=(,+\-*/^&<>:;]$/.test(before); };
   const applySuggestion = (sg) => {
@@ -221,12 +222,23 @@ function App() {
   };
   const clearSel = () => { const patch = {}; forSel((r, c, a) => { const cur = sheet.cells[a]; if (cur && cur.v !== "" && cur.v !== undefined) patch[a] = { v: cur.s && cur.s.type === "checkbox" ? "FALSE" : "" }; }); if (Object.keys(patch).length) setCells(patch); };
   const structural = (axis, at, count) => { commit((w) => structuralChange(w, sheet.id, axis, at, count)); setEdit(null); };
-  const blockFor = () => dataBlock(sheet, values, rng.r2 > rng.r1 ? rng : null);
+  const rowFilled = (r) => { const ur = usedRange(sheet); if (!ur) return false; for (let c = 0; c <= ur.c2; c++) { const v = values.get(A(r, c)); if (v !== undefined && v !== null && v !== "") return true; } return false; };
+  const blockFor = () => {
+    if (rng.r2 > rng.r1) return dataBlock(sheet, values, rng);
+    const main = dataBlock(sheet, values, null);
+    if (main && sel.ar >= main.r1 && sel.ar <= main.r2) return main;
+    if (!rowFilled(sel.ar)) return main && sel.ar === 0 ? main : null;
+    let r1 = sel.ar, r2 = sel.ar; while (r1 > 0 && rowFilled(r1 - 1)) r1--; while (r2 < sheet.rows - 1 && rowFilled(r2 + 1)) r2++;
+    const ur = usedRange(sheet);
+    const headerLike = r2 > r1 && Array.from({ length: ur.c2 + 1 }, (_, c) => values.get(A(r1, c))).every((v) => v === undefined || v === null || v === "" || typeof v === "string") && Array.from({ length: ur.c2 + 1 }, (_, c) => values.get(A(r1 + 1, c))).some((v) => typeof v === "number");
+    return { r1: headerLike ? r1 + 1 : r1, r2, c1: 0, c2: ur.c2 };
+  };
+  const colRun = () => { let r1 = sel.ar, r2 = sel.ar; const has = (r) => { const cl = sheet.cells[A(r, sel.ac)]; return cl && cl.v !== "" && cl.v !== undefined; }; while (r1 > 0 && has(r1 - 1)) r1--; while (r2 < sheet.rows - 1 && has(r2 + 1)) r2++; return { r1, r2 }; };
   const doSort = (dir) => { const b = blockFor(); if (!b) return toast("Nothing to sort.", "warn"); updSheet((s) => sortSheet(s, values, b, sel.ac, dir)); toast(`Sorted rows ${b.r1 + 1}–${b.r2 + 1} by column ${colName(sel.ac)} ${dir === "desc" ? "big → small" : "small → big"}.`); };
   const doDedupe = () => { const b = blockFor(); if (!b) return toast("Nothing to check.", "warn"); const cols = rng.c2 > rng.c1 ? Array.from({ length: rng.c2 - rng.c1 + 1 }, (_, i) => rng.c1 + i) : Array.from({ length: b.c2 - b.c1 + 1 }, (_, i) => b.c1 + i); const res = removeDuplicateRows(sheet, values, b, cols); if (!res.removed) return toast("No duplicate rows found in rows " + (b.r1 + 1) + "–" + (b.r2 + 1) + "."); updSheet(() => res.sheet); toast(`Removed ${res.removed} duplicate row${res.removed > 1 ? "s" : ""}.`); };
   const doTrim = () => { const g = rng.r2 > rng.r1 || rng.c2 > rng.c1 ? rng : usedRange(sheet); if (!g) return; const res = trimCells(sheet, g); if (!res.n) return toast("No extra spaces found."); updSheet(() => res.sheet); toast(`Trimmed ${res.n} cell${res.n > 1 ? "s" : ""}.`); };
-  const doFillBlanks = () => { const g = rng.r2 > rng.r1 ? rng : (() => { const b = blockFor(); return b ? { r1: b.r1, r2: b.r2, c1: sel.ac, c2: sel.ac } : null; })(); if (!g) return; const res = fillDownBlanks(sheet, g); if (!res.filled) return toast("No blank cells below a value in that range."); updSheet(() => res.sheet); toast(`Filled ${res.filled} blank cell${res.filled > 1 ? "s" : ""}.`); };
-  const doSplit = (delim) => { const g = rng.r2 > rng.r1 ? rng : (() => { const b = blockFor(); return b ? { r1: b.r1, r2: b.r2 } : { r1: sel.ar, r2: sel.ar }; })(); const res = splitColumn(sheet, g, sel.ac, delim); if (res.parts < 2) return toast("No cells contained that delimiter.", "warn"); updSheet(() => res.sheet); toast(`Split into ${res.parts} columns.`); };
+  const doFillBlanks = () => { const g = rng.r2 > rng.r1 ? rng : (() => { const b = dataBlock(sheet, values, null); if (b && sel.ar >= b.r1 && sel.ar <= b.r2) return { r1: b.r1, r2: b.r2, c1: sel.ac, c2: sel.ac }; let r2 = sel.ar; for (let r = sel.ar; r < sheet.rows; r++) { const cl = sheet.cells[A(r, sel.ac)]; if (cl && cl.v !== "" && cl.v !== undefined) r2 = r; } return r2 > sel.ar ? { r1: sel.ar, r2, c1: sel.ac, c2: sel.ac } : null; })(); if (!g) return; const res = fillDownBlanks(sheet, g); if (!res.filled) return toast("No blank cells below a value in that range."); updSheet(() => res.sheet); toast(`Filled ${res.filled} blank cell${res.filled > 1 ? "s" : ""}.`); };
+  const doSplit = (delim) => { const g = rng.r2 > rng.r1 ? rng : colRun(); const res = splitColumn(sheet, g, sel.ac, delim); if (res.parts < 2) return toast("No cells contained that delimiter.", "warn"); updSheet(() => res.sheet); toast(`Split into ${res.parts} columns.`); };
   const filterByValue = (op) => { const v = formatValue(values.get(activeAddr) ?? null, activeStyle.fmt); updSheet((s) => ({ ...s, filter: { c: sel.ac, v, op: op || "eq" } })); toast(`Filter: ${op === "neq" ? "hiding" : "showing only"} "${v}" in column ${colName(sel.ac)}.`); };
   const addSheet = (base, cells) => {
     const names = new Set(wbRef.current.sheets.map((s) => s.name.toLowerCase())); let name = base || "Sheet" + (wbRef.current.sheets.length + 1); let k = 2; const b0 = name; while (names.has(name.toLowerCase())) name = b0 + " " + k++;
@@ -514,6 +526,7 @@ function App() {
       for (let r = 0; r < sheet.rows; r++) { const a = A(r, c); const v = values.get(a); if (v === undefined || v === null) continue; const s = (sheet.cells[a] || {}).s || {}; if (s.type === "progress" || isSpark(v)) { w = Math.max(w, 120); continue; } const t = formatValue(v, s.fmt, s.dec); cv.font = (s.b ? "600 " : "") + (s.size === "lg" ? "16px" : "13px") + " Inter, system-ui, sans-serif"; w = Math.max(w, cv.measureText(t).width + (s.type === "status" ? 30 : 16) + (sheet.validation[a] ? 18 : 0)); }
       updSheet((s) => ({ ...s, colW: { ...s.colW, [c]: Math.min(520, Math.ceil(w)) } })); toast("Column " + colName(c) + " fitted to content.");
     },
+    commitPending(dr, dc) { commitEdit(dr, dc); },
     sliderStart() { pushHistory(); },
     sliderChange(r, c, v) { commit((wk) => mapSheet(wk, sheet.id, (s) => patchCells(s, { [A(r, c)]: { v: String(v) } })), { noHistory: true }); },
   });
@@ -535,6 +548,13 @@ function App() {
   const gridKey = (e) => {
     if (e.target !== gridRef.current) return;
     const mod = e.ctrlKey || e.metaKey; const k = e.key;
+    if (pendingEdit.current) {
+      // keystrokes that arrive before the cell editor takes focus belong to the edit in progress
+      if (k.length === 1 && !mod) { e.preventDefault(); setEdit((x) => (x ? { ...x, text: x.text + k, caret: x.text.length + 1 } : x)); return; }
+      if (k === "Backspace") { e.preventDefault(); setEdit((x) => (x ? { ...x, text: x.text.slice(0, -1), caret: Math.max(0, x.text.length - 1) } : x)); return; }
+      if (k === "Enter" || k === "Tab") { e.preventDefault(); setTimeout(() => H.commitPending(k === "Tab" ? 0 : e.shiftKey ? -1 : 1, k === "Tab" ? (e.shiftKey ? -1 : 1) : 0), 0); return; }
+      if (k === "Escape") { e.preventDefault(); cancelEdit(); return; }
+    }
     const dirs = { ArrowUp: [-1, 0], ArrowDown: [1, 0], ArrowLeft: [0, -1], ArrowRight: [0, 1] };
     if (dirs[k]) {
       e.preventDefault(); const [dr, dc] = dirs[k]; const fr = e.shiftKey ? sel.fr : sel.ar, fc = e.shiftKey ? sel.fc : sel.ac;
@@ -587,7 +607,7 @@ function App() {
   const editorEl = edit && edit.sid === sheet.id ? (edit.src === "cell" ? (
     <input ref={cellEdRef} autoFocus id="cell-editor" aria-label={"Edit " + A(edit.r, edit.c)} value={edit.text} spellCheck={false}
       onChange={(e) => setEditText(e.target.value, e.target.selectionStart)} onKeyDown={editorKey} onKeyUp={trackCaret} onClick={trackCaret}
-      onFocus={(e) => { const l = e.target.value.length; try { e.target.setSelectionRange(l, l); } catch (er) { /* ignore */ } }}
+      onFocus={(e) => { pendingEdit.current = false; const l = e.target.value.length; try { e.target.setSelectionRange(l, l); } catch (er) { /* ignore */ } }}
       className={"absolute left-0 top-0 z-30 h-full bg-white px-1.5 text-[13px] text-slate-900 outline-none ring-2 ring-amber-600 dark:bg-slate-800 dark:text-white " + (isFormula(edit.text) ? "font-mono text-[12.5px]" : "")}
       style={{ width: Math.max(sheet.colW[edit.c] || DEFAULT_W, Math.min(560, edit.text.length * 7.6 + 24)) }} />
   ) : <span className="truncate font-mono text-[12px] text-sky-700 dark:text-sky-300">{edit.text}</span>) : null;

@@ -50,7 +50,7 @@ function CommandPalette({ onClose, onRun, customWords, setCustomWords, initialQu
   const [adding, setAdding] = useState(false); const [word, setWord] = useState(""); const [target, setTarget] = useState("fn:SUM");
   const inputRef = useRef(null);
   useEffect(() => { setQ(initialQuery || ""); }, [initialQuery]);
-  useEffect(() => { const t = setTimeout(() => inputRef.current && inputRef.current.focus(), 10); return () => clearTimeout(t); }, [adding]);
+  React.useLayoutEffect(() => { if (!adding && inputRef.current) inputRef.current.focus(); }, [adding]);
   const results = useMemo(() => searchActions(q, customWords), [q, customWords]);
   useEffect(() => setIdx(0), [q]);
   const run = (a) => { onClose(); setTimeout(() => onRun(a.id), 0); };
@@ -66,7 +66,7 @@ function CommandPalette({ onClose, onRun, customWords, setCustomWords, initialQu
       <div role="dialog" aria-label="Command palette" className="w-full max-w-xl overflow-hidden rounded-xl border border-slate-200 bg-white shadow-2xl dark:border-slate-700 dark:bg-slate-900">
         <div className="flex items-center gap-2 border-b border-slate-200 px-3 dark:border-slate-700">
           <Search size={17} className="text-amber-600 dark:text-amber-400" />
-          <input ref={inputRef} id="palette-input" value={q} onChange={(e) => setQ(e.target.value)} onKeyDown={key} placeholder="Type in English or Hinglish: jodo, chart banao, goal seek, boss mode…" className="h-12 flex-1 bg-transparent text-[14.5px] text-slate-900 outline-none placeholder:text-slate-400 dark:text-white" />
+          <input ref={inputRef} autoFocus id="palette-input" value={q} onChange={(e) => setQ(e.target.value)} onKeyDown={key} placeholder="Type in English or Hinglish: jodo, chart banao, goal seek, boss mode…" className="h-12 flex-1 bg-transparent text-[14.5px] text-slate-900 outline-none placeholder:text-slate-400 dark:text-white" />
           <kbd className="rounded border border-slate-300 px-1.5 text-[10.5px] text-slate-500 dark:border-slate-600">Esc</kbd>
         </div>
         {!adding ? (
