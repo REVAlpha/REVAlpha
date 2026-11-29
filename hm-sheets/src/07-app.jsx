@@ -143,7 +143,7 @@ function App() {
   useEffect(() => {
     const t = setTimeout(() => {
       let json; try { json = JSON.stringify({ ...wb, activeSheet: activeId }); } catch (e) { setSaveState("unsaved"); return; }
-      if (json.length > 4500000) { setSaveState("toolarge"); if (!warnedBig.current) { warnedBig.current = true; toast("This workbook is too large for browser auto-save. Use File → Export (.xlsx or .json) to keep your work.", "warn"); } return; }
+      if (json.length > 4500000) { setSaveState(teamRef.current.mode === "live" ? "saved" : "toolarge"); if (!warnedBig.current && teamRef.current.mode !== "live") { warnedBig.current = true; toast("This workbook is too large for browser auto-save. Use File → Export (.xlsx or .json) to keep your work.", "warn"); } return; }
       try { window.localStorage.setItem(STORE_KEY, json); setSaveState("saved"); } catch (e) { setSaveState("unsaved"); }
     }, 700); setSaveState("saving"); return () => clearTimeout(t);
   }, [wb, activeId]);
@@ -156,17 +156,26 @@ function App() {
   const toast = useCallback((msg, tone) => { const id = uid(); setToasts((t) => [...t.slice(-3), { id, msg, tone }]); setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), 3400); }, []);
 
   /* ----- history & commits ----- */
+  // History holds deltas: undo restores only what that change touched, so teammates' edits survive.
+  const collabRef = useRef(null); const roWarned = useRef(0);
+  const [team, setTeam] = useState({ mode: "connecting", me: null, canWrite: true, pending: 0, peers: [], names: {} });
+  const teamRef = useRef(team); teamRef.current = team;
+  const syncOut = (prev, next, d) => { const c = collabRef.current; if (c && (teamRef.current.mode === "live") && !d.empty) c.push(prev, next, d); };
   const commit = useCallback((fn, opts) => {
+    if (teamRef.current.mode === "live" && !teamRef.current.canWrite) { if (Date.now() - roWarned.current > 4000) { roWarned.current = Date.now(); toast("View only. Ask the owner for Contributor access to edit.", "warn"); } return false; }
     const prev = wbRef.current; const next = fn(prev); if (!next || next === prev) return false;
-    if (!(opts && opts.noHistory)) { const h = hist.current; h.past.push(prev); const big = next.sheets.reduce((a, x) => a + Object.keys(x.cells).length, 0) > 60000; const cap = big ? 15 : 50; while (h.past.length > cap) h.past.shift(); h.future = []; }
-    wbRef.current = next; setWb(next); return true;
-  }, []);
-  const pushHistory = () => { const h = hist.current; h.past.push(wbRef.current); if (h.past.length > 50) h.past.shift(); h.future = []; setTick((t) => t + 1); };
-  const undo = () => { const h = hist.current; if (!h.past.length) return toast("Nothing to undo."); const prev = h.past.pop(); h.future.push(wbRef.current); wbRef.current = prev; setWb(prev); setEdit(null); };
-  const redo = () => { const h = hist.current; if (!h.future.length) return toast("Nothing to redo."); const next = h.future.pop(); h.past.push(wbRef.current); wbRef.current = next; setWb(next); setEdit(null); };
+    const d = diffWb(prev, next);
+    if (!(opts && opts.noHistory) && !d.empty && !d.onlyLocal) { const h = hist.current; h.past.push({ before: prev, after: next, d }); const big = next.sheets.reduce((a, x) => a + Object.keys(x.cells).length, 0) > 60000; const cap = big ? 15 : 50; while (h.past.length > cap) h.past.shift(); h.future = []; }
+    wbRef.current = next; setWb(next); syncOut(prev, next, d); return true;
+  }, []); // eslint-disable-line
+  const pushHistory = () => { const h = hist.current; h.past.push({ before: wbRef.current, after: null, d: null }); if (h.past.length > 50) h.past.shift(); h.future = []; setTick((t) => t + 1); };
+  const settle = (en) => { if (!en.d) { en.after = wbRef.current; en.d = diffWb(en.before, en.after); } return en; };
+  const replaceWb = (next) => { const prev = wbRef.current; const d = diffWb(prev, next); wbRef.current = next; setWb(next); syncOut(prev, next, d); };
+  const undo = () => { if (teamRef.current.mode === "live" && !teamRef.current.canWrite) return; const h = hist.current; if (!h.past.length) return toast("Nothing to undo."); const en = settle(h.past.pop()); h.future.push(en); replaceWb(applyDelta(wbRef.current, en.before, en.d)); setEdit(null); };
+  const redo = () => { if (teamRef.current.mode === "live" && !teamRef.current.canWrite) return; const h = hist.current; if (!h.future.length) return toast("Nothing to redo."); const en = h.future.pop(); h.past.push(en); replaceWb(applyDelta(wbRef.current, en.after, en.d)); setEdit(null); };
   const updSheet = (fn, opts, sid) => commit((w) => mapSheet(w, sid || sheet.id, fn), opts);
   const changeLog = (sh, patch) => { const out = []; const ts = Date.now(); for (const [a, val] of Object.entries(patch)) { const before = sh.cells[a] ? sh.cells[a].v ?? "" : ""; const after = val === null ? "" : val.v !== undefined ? val.v : before; if (String(before) !== String(after)) out.push({ ts, sid: sh.id, addr: a, b: String(before).slice(0, 200), a: String(after).slice(0, 200) }); } return out; };
-  const withLog = (w, entries) => (entries.length ? { ...w, log: [...(w.log || []), ...entries].slice(-500) } : w);
+  const withLog = (w, entries) => { if (!entries.length) return w; const by = teamRef.current.me && teamRef.current.me.id; const stamped = by ? entries.map((e) => ({ ...e, by })) : entries; if (collabRef.current && teamRef.current.mode === "live") collabRef.current.appendLog(stamped); return { ...w, log: [...(w.log || []), ...stamped].slice(-500) }; };
   const logEvent = (label, sid) => commit((w) => withLog(w, [{ ts: Date.now(), sid: sid || sheet.id, addr: "", b: "", a: label, ev: 1 }]), { noHistory: true });
   const applyAuto = (sh, patch) => {
     if (!(sh.automations || []).length) return { patch, notes: null };
@@ -294,7 +303,9 @@ function App() {
   const duplicateSheet = (id) => { const sh = wbRef.current.sheets.find((s) => s.id === id); if (!sh) return; const copy = JSON.parse(JSON.stringify(sh)); copy.id = "s_" + uid(); const names = new Set(wbRef.current.sheets.map((s) => s.name.toLowerCase())); let n = sh.name + " (copy)"; let k = 2; while (names.has(n.toLowerCase())) n = sh.name + " (copy " + k++ + ")"; copy.name = n; copy.charts = (copy.charts || []).map((c) => ({ ...c, id: uid() })); commit((w) => { const i = w.sheets.findIndex((s) => s.id === id); const sheets = [...w.sheets]; sheets.splice(i + 1, 0, copy); return { ...w, sheets }; }); setActiveId(copy.id); };
   const deleteSheet = (id) => { if (wbRef.current.sheets.length < 2) return toast("A workbook needs at least one sheet.", "warn"); commit((w) => { const names = {}; for (const [n, d] of Object.entries(w.names)) if (d.sheet !== id) names[n] = d; return { ...w, sheets: w.sheets.filter((s) => s.id !== id), names }; }); };
   const saveSnapshot = (name) => { commit((w) => ({ ...w, snapshots: [...w.snapshots, { id: uid(), name, ts: Date.now(), sheets: JSON.parse(JSON.stringify(w.sheets)), names: { ...w.names } }].slice(-20) })); toast(`Checkpoint "${name}" saved.`); };
-  const restoreSnapshot = (id) => { const sn = wbRef.current.snapshots.find((s) => s.id === id); if (!sn) return; commit((w) => withLog({ ...w, sheets: JSON.parse(JSON.stringify(sn.sheets)), names: { ...sn.names } }, [{ ts: Date.now(), sid: sheet.id, addr: "", b: "", a: `Restored checkpoint "${sn.name}"`, ev: 1 }])); setDiffId(null); toast(`Restored "${sn.name}". Press Ctrl+Z to undo.`); };
+  const ensureSnap = async (id) => { const sn = wbRef.current.snapshots.find((s) => s.id === id); if (!sn) return null; if (sn.sheets) return sn; const c = collabRef.current; if (!c) return null; toast("Loading checkpoint…"); try { const sheets = await c.loadSnapshot(id); applyRemote(); return { ...sn, sheets }; } catch (e) { toast("Could not load that checkpoint.", "warn"); return null; } };
+  const openDiff = async (id) => { if (!id) return setDiffId(null); const sn = await ensureSnap(id); if (sn) setDiffId(id); };
+  const restoreSnapshot = async (id) => { const sn0 = await ensureSnap(id); if (!sn0) return; const sn = { ...sn0, sheets: sn0.sheets.map((x) => ({ ...x, notes: x.notes || {}, pages: (wbRef.current.sheets.find((y) => y.id === x.id) || {}).pages || {}, activeView: "grid", filter: null })) }; commit((w) => withLog({ ...w, sheets: JSON.parse(JSON.stringify(sn.sheets)), names: { ...sn.names } }, [{ ts: Date.now(), sid: sheet.id, addr: "", b: "", a: `Restored checkpoint "${sn.name}"`, ev: 1 }])); setDiffId(null); toast(`Restored "${sn.name}". Press Ctrl+Z to undo.`); };
   const fixIssue = (it) => {
     const sh = wbRef.current.sheets.find((s) => s.id === it.sid); const p = parseA1(it.addr);
     for (const d of [-1, 1, -2, 2]) { const src = sh.cells[A(p.r + d, p.c)]; if (src && isFormula(src.v)) { const f = shiftFormula(src.v, -d, 0); setCells({ [it.addr]: { v: f } }, null, it.sid); toast(`${it.addr} now uses ${f}`); setAuditTick((t) => t + 1); return; } }
@@ -409,6 +420,64 @@ function App() {
       srRef.current = rec; rec.start(); setVoice((v) => ({ ...v, listening: true }));
     } catch (e) { toast("Voice input is not available here.", "warn"); }
   };
+  /* ----- team workspace: shared store, identity, presence ----- */
+  const roomRef = useRef(null); const userRef = useRef(null);
+  const applyRemote = () => {
+    const c = collabRef.current; if (!c || teamRef.current.mode !== "live") return;
+    const built = c.build(wbRef.current); if (!built) return;
+    wbRef.current = built; setWb(built);
+  };
+  useEffect(() => {
+    let alive = true; let loadTimer = null;
+    (async () => {
+      const [db, user, room] = await Promise.all([getCap("db"), getCap("user"), getCap("room")]);
+      if (!alive) return;
+      userRef.current = user; roomRef.current = room;
+      if (!db) { setTeam((t) => ({ ...t, mode: "local" })); return; }
+      const me = user ? await user.me() : { id: null, name: "", color: "#c39a3e" };
+      let canWrite = user ? await user.can("data.write") : null; if (canWrite === null) canWrite = true;
+      if (!alive) return;
+      const col = new Collab(db, me, {
+        onRemote: () => {
+          if (!alive) return;
+          if (teamRef.current.mode === "connecting") {
+            clearTimeout(loadTimer);
+            if (col.isEmpty()) { setTeam((t) => ({ ...t, mode: "empty", me, canWrite })); return; }
+            LS.set("hmsheets.local-backup", { ...wbRef.current, snapshots: [] });
+            const built = col.build({ ...wbRef.current, snapshots: [] }); teamRef.current = { ...teamRef.current, mode: "live", me, canWrite }; setTeam((t) => ({ ...t, mode: "live", me, canWrite }));
+            if (built) { hist.current = { past: [], future: [] }; wbRef.current = built; setWb(built); if (!built.sheets.find((x) => x.id === activeId)) setActiveId(built.sheets[0].id); }
+            return;
+          }
+          if (teamRef.current.mode === "empty" && !col.isEmpty()) { teamRef.current = { ...teamRef.current, mode: "live" }; setTeam((t) => ({ ...t, mode: "live" })); const built = col.build({ ...wbRef.current, snapshots: [] }); if (built) { hist.current = { past: [], future: [] }; wbRef.current = built; setWb(built); setActiveId(built.sheets[0].id); } return; }
+          applyRemote();
+        },
+        onSync: (n) => setTeam((t) => (t.pending === n ? t : { ...t, pending: n })),
+        onWriteError: (e, path) => toast(e && e.code === "quota_exceeded" ? "The team workspace is full. Delete old checkpoints or sheets, then try again." : path.startsWith("cells/") ? "Some rows could not be saved to the team workspace (a block of 100 rows is over the size limit, or you no longer have edit access)." : "A change could not be saved to the team workspace: " + ((e && e.message) || "unknown error"), "warn"),
+        onError: (e) => { if (e && (e.code === "revoked" || e.code === "not_granted")) setTeam((t) => ({ ...t, mode: "local" })); },
+      });
+      collabRef.current = col; col.start();
+      loadTimer = setTimeout(() => { if (alive && teamRef.current.mode === "connecting") { setTeam((t) => ({ ...t, mode: "slow" })); } }, 10000);
+      if (room) {
+        const t0 = Date.now();
+        room.presence({ who: { c: me.color || "#c39a3e", t: t0 }, uid: me.id || null }).catch(() => {});
+        room.onPeers(({ peers }) => { if (alive) setTeam((t) => ({ ...t, peers: peers.filter((p) => !p.sameTab && p.kind === "viewer") })); });
+      }
+    })();
+    return () => { alive = false; clearTimeout(loadTimer); if (collabRef.current) collabRef.current.stop(); };
+  }, []); // eslint-disable-line
+  // publish my selection to teammates
+  useEffect(() => { const room = roomRef.current; if (!room) return; const t = setTimeout(() => room.presence({ sid: sheet.id, a: activeAddr, e: edit ? 1 : 0 }).catch(() => {}), 120); return () => clearTimeout(t); }, [sheet.id, activeAddr, !!edit]); // eslint-disable-line
+  // resolve names for peers and log authors
+  useEffect(() => {
+    const user = userRef.current; if (!user) return;
+    const ids = new Set(); for (const p of team.peers) { const id = p.by || (p.presence && p.presence.uid); if (id) ids.add(id); } for (const e of (wb.log || []).slice(-200)) if (e.by) ids.add(e.by); for (const sn of wb.snapshots || []) if (sn.by) ids.add(sn.by);
+    const missing = [...ids].filter((id) => !(id in team.names)); if (!missing.length) return;
+    user.profiles(missing).then((ps) => setTeam((t) => { const names = { ...t.names }; for (const id of missing) { const p = ps[id]; names[id] = p ? { name: p.name || "", color: p.color, avatar: p.avatarUrl, isMe: p.isMe } : { name: "" }; } return { ...t, names }; })).catch(() => {});
+  }, [team.peers, wb.log, wb.snapshots]); // eslint-disable-line
+  const shareWorkbook = () => { const c = collabRef.current; if (!c) return; c.uploadAll(wbRef.current); teamRef.current = { ...teamRef.current, mode: "live" }; setTeam((t) => ({ ...t, mode: "live" })); hist.current = { past: [], future: [] }; toast("Sharing this workbook with your team. Everyone who opens this page now sees the same data."); };
+  const whoName = (id) => { if (!id) return "Someone"; const n = team.names[id]; if (n && n.isMe) return "You"; return (n && n.name) || "Someone"; };
+  const peerMap = useMemo(() => { const m = new Map(); for (const p of team.peers) { const pr = p.presence || {}; if (pr.sid !== sheet.id || !pr.a) continue; const id = p.by || pr.uid; const nm = whoName(id); m.set(pr.a, { color: (pr.who && pr.who.c) || "#7c3aed", label: nm === "Someone" ? "?" : nm.split(/\s+/).map((x) => x[0]).join("").slice(0, 2).toUpperCase(), name: nm, editing: !!pr.e }); } return m; }, [team.peers, team.names, sheet.id]); // eslint-disable-line
+
   useEffect(() => {
     let alive = true;
     getCap("dictation").then((d) => {
@@ -476,8 +545,8 @@ function App() {
       case "export:xlsx": return exportAs("xlsx"); case "export:csv": return exportAs("csv"); case "export:json": return exportAs("json");
       case "import": return fileRef.current && fileRef.current.click();
       case "sheet:add": return addSheet();
-      case "wb:new": return setModal({ type: "confirm", title: "Start a blank workbook?", body: "The current workbook is replaced. You can bring it back with Undo (Ctrl+Z) during this session, or export it first.", confirm: "New blank workbook", run: () => { const n = makeBlankWorkbook(); commit(() => n); setActiveId(n.sheets[0].id); setSel({ ar: 0, ac: 0, fr: 0, fc: 0 }); setDiffId(null); } });
-      case "wb:sample": return setModal({ type: "confirm", title: "Reload the sample workbook?", body: "This replaces the current workbook with the Hospitality Minds portfolio sample. Undo (Ctrl+Z) brings yours back.", confirm: "Reload sample", run: () => { const n = makeStarterWorkbook(); commit(() => n); setActiveId(n.sheets[0].id); setDiffId(null); } });
+      case "wb:new": return setModal({ type: "confirm", title: "Start a blank workbook?", body: team.mode === "live" ? "This replaces the shared workbook for everyone on the team. Undo (Ctrl+Z) brings it back during this session. Consider saving a checkpoint first." : "The current workbook is replaced. You can bring it back with Undo (Ctrl+Z) during this session, or export it first.", confirm: "New blank workbook", run: () => { const n = makeBlankWorkbook(); commit(() => n); setActiveId(n.sheets[0].id); setSel({ ar: 0, ac: 0, fr: 0, fc: 0 }); setDiffId(null); } });
+      case "wb:sample": return setModal({ type: "confirm", title: "Reload the sample workbook?", body: team.mode === "live" ? "This replaces the shared workbook for everyone on the team with the sample. Undo (Ctrl+Z) brings it back during this session." : "This replaces the current workbook with the Hospitality Minds portfolio sample. Undo (Ctrl+Z) brings yours back.", confirm: "Reload sample", run: () => { const n = makeStarterWorkbook(); commit(() => n); setActiveId(n.sheets[0].id); setDiffId(null); } });
       case "dark": return setDark((d) => !d);
       case "slider": return sliderFor(sel.ar, sel.ac); case "whatif": return setDrawer("whatif");
       case "goalseek": return setModal({ type: "goalseek", defaults: goalDefaults() });
@@ -740,10 +809,17 @@ function App() {
             <IconBtn icon={Table2} label="Pivot" active={drawerOpen("pivot")} onClick={() => toggleDrawer("pivot")}><span className="hidden xl:inline">Pivot</span></IconBtn>
             <IconBtn icon={BarChart3} label="Charts" active={drawerOpen("charts")} onClick={() => toggleDrawer("charts")}><span className="hidden xl:inline">Charts</span></IconBtn>
             <IconBtn icon={MessageCircle} label="WhatsApp Summary" onClick={openWhatsApp}><span className="hidden xl:inline">WhatsApp</span></IconBtn>
+            <TeamBadge team={team} whoName={whoName} />
             <IconBtn icon={dark ? Sun : Moon} label={dark ? "Light mode" : "Dark mode"} onClick={() => setDark((d) => !d)} />
           </div>
         </header>
 
+        {team.mode === "empty" ? (
+          <div className="hm-gutter flex flex-wrap items-center gap-3 border-b border-amber-200 bg-amber-50 py-2 text-[13px] text-amber-900 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-200">
+            <Users size={16} /><span className="min-w-0 flex-1">{team.canWrite ? "The team workspace for this page is empty. Share this workbook so everyone who opens the page sees and edits the same data, live." : "The team workspace is empty. The owner or an editor needs to share a workbook first. You're working on this device only."}</span>
+            {team.canWrite ? <Btn primary onClick={shareWorkbook}><Users size={14} /> Share this workbook with the team</Btn> : null}
+          </div>) : null}
+        {team.mode === "slow" ? <div className="hm-gutter border-b border-slate-200 bg-slate-50 py-1.5 text-[12.5px] text-slate-600 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-300">Can't reach the team workspace yet. You're seeing this device's copy; it updates when the connection comes back.</div> : null}
         {/* formatting & power strip */}
         <div className="hm-gutter flex items-center gap-0.5 overflow-x-auto border-b border-slate-200 bg-white py-1 dark:border-slate-800 dark:bg-slate-950 hm-scroll" role="toolbar" aria-label="Formatting">
           <IconBtn icon={Bold} label="Bold" kbd="Ctrl+B" active={!!activeStyle.b} onClick={() => toggleStyle("b")} />
@@ -809,7 +885,7 @@ function App() {
               {activeView.type === "calendar" ? <CalendarView sheet={sheet} values={comp.values} tbl={tbl} view={activeView} onOpen={setRowPage} onMoveDate={(r, c, d) => { const t = ymd(d); writeRaw(sheet.id, r, c, t.y + "-" + String(t.m + 1).padStart(2, "0") + "-" + String(t.d).padStart(2, "0")); }} onNew={(preset) => setModal({ type: "form", preset })} /> : null}
               {activeView.type === "timeline" ? <TimelineView sheet={sheet} values={comp.values} tbl={tbl} view={activeView} onOpen={setRowPage} /> : null}
               {activeView.type === "gallery" ? <GalleryView sheet={sheet} values={comp.values} tbl={tbl} view={activeView} onOpen={setRowPage} onNew={(preset) => setModal({ type: "form", preset })} /> : null}
-            </div>) : activeView ? <div className="flex min-h-0 flex-1 items-center justify-center text-[13px] text-slate-500">This sheet has no table yet. Switch to Grid and add a header row.</div> : <Grid sheet={sheet} comp={comp} sel={sel} editing={edit && edit.sid === sheet.id ? edit : null} editor={editorEl} hlMap={hlMap} xrMap={xrInfo ? xrInfo.map : null} cfMap={cfMap} diffMap={diffMap} hidden={hidden} api={api} gridRef={gridRef} scrollRef={scrollRef} onKeyDown={gridKey} fillPreview={fillPreview} dark={dark} onAddRows={() => { updSheet((s) => ({ ...s, rows: Math.min(100000, s.rows + 1000) }), { noHistory: true }); toast("Added 1,000 rows."); }} />}
+            </div>) : activeView ? <div className="flex min-h-0 flex-1 items-center justify-center text-[13px] text-slate-500">This sheet has no table yet. Switch to Grid and add a header row.</div> : <Grid peerMap={peerMap} sheet={sheet} comp={comp} sel={sel} editing={edit && edit.sid === sheet.id ? edit : null} editor={editorEl} hlMap={hlMap} xrMap={xrInfo ? xrInfo.map : null} cfMap={cfMap} diffMap={diffMap} hidden={hidden} api={api} gridRef={gridRef} scrollRef={scrollRef} onKeyDown={gridKey} fillPreview={fillPreview} dark={dark} onAddRows={() => { updSheet((s) => ({ ...s, rows: Math.min(100000, s.rows + 1000) }), { noHistory: true }); toast("Added 1,000 rows."); }} />}
             {chartDock === "bottom" && (sheet.charts || []).length ? (
               <div className="flex max-h-[300px] shrink-0 gap-3 overflow-x-auto border-t border-slate-200 bg-slate-50 p-3 dark:border-slate-800 dark:bg-slate-950 hm-scroll">
                 {sheet.charts.map((ch) => <div key={ch.id} className="w-[380px] shrink-0"><ChartCard sheet={sheet} comp={comp} chart={ch} dark={dark} height={190} onUpdate={(p) => updSheet((s) => ({ ...s, charts: s.charts.map((c) => (c.id === ch.id ? { ...c, ...p } : c)) }))} onDelete={() => updSheet((s) => ({ ...s, charts: s.charts.filter((c) => c.id !== ch.id) }))} /></div>)}
@@ -824,7 +900,7 @@ function App() {
                 {drawer === "charts" ? <ChartsPanel sheet={sheet} comp={comp} dark={dark} selRange={rangeA1(rng)} onAdd={addChart} dock={chartDock} setDock={setChartDock} onUpdate={(id, p) => updSheet((s) => ({ ...s, charts: s.charts.map((c) => (c.id === id ? { ...c, ...p } : c)) }), { noHistory: !!p.title })} onDelete={(id) => updSheet((s) => ({ ...s, charts: s.charts.filter((c) => c.id !== id) }))} /> : null}
                 {drawer === "whatif" ? <WhatIfPanel wb={wb} engine={engine} graph={graph} activeIsNumeric={!!isNumericLiteral} onConvertActive={() => sliderFor(sel.ar, sel.ac)} onJump={jump} onSlideStart={() => pushHistory()} onSlide={(sid, addr, v) => commit((w) => mapSheet(w, sid, (s) => patchCells(s, { [addr]: { v: String(v) } })), { noHistory: true })} onRemove={(sid, addr) => commit((w) => mapSheet(w, sid, (s) => { const sl = { ...s.sliders }; delete sl[addr]; return { ...s, sliders: sl }; }))} /> : null}
                 {drawer === "audit" ? <AuditPanel issues={auditIssues} ranAt={"at " + auditAt} onJump={jump} onFix={fixIssue} onRescan={() => setAuditTick((t) => t + 1)} /> : null}
-                {drawer === "snapshots" ? <SnapshotsPanel wb={wb} diffId={diffId} setDiffId={setDiffId} onSave={saveSnapshot} onRestore={restoreSnapshot} onDelete={(id) => { commit((w) => ({ ...w, snapshots: w.snapshots.filter((s) => s.id !== id) })); if (diffId === id) setDiffId(null); }} activeSheetId={sheet.id} onJump={jump} /> : null}
+                {drawer === "snapshots" ? <SnapshotsPanel wb={wb} diffId={diffId} setDiffId={openDiff} whoName={whoName} onSave={saveSnapshot} onRestore={restoreSnapshot} onDelete={(id) => { commit((w) => ({ ...w, snapshots: w.snapshots.filter((s) => s.id !== id) })); if (diffId === id) setDiffId(null); }} activeSheetId={sheet.id} onJump={jump} /> : null}
               </Drawer>
             </div>) : null}
           {dragOver ? <div className="pointer-events-none absolute inset-3 z-50 flex items-center justify-center rounded-xl border-2 border-dashed border-amber-500 bg-amber-50/80 text-[15px] font-semibold text-amber-900 dark:bg-slate-900/80 dark:text-amber-200">Drop CSV, TSV, JSON or XLSX to import</div> : null}
@@ -860,8 +936,8 @@ function App() {
       {modal && modal.type === "cf" ? <CFModal sheet={sheet} range={rangeA1(rng)} onClose={() => setModal(null)} onAdd={(rule) => { updSheet((s) => ({ ...s, cf: [...(s.cf || []), rule] })); toast("Rule added to " + rule.range + "."); }} onDelete={(id) => updSheet((s) => ({ ...s, cf: s.cf.filter((r) => r.id !== id) }))} /> : null}
       {modal && modal.type === "find" ? <FindModal wb={wb} sid={sheet.id} onClose={() => setModal(null)} onJump={jump} onReplace={(f, r, mc, all) => { let n = 0; const re = new RegExp(f.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), mc ? "g" : "gi"); commit((w) => ({ ...w, sheets: w.sheets.map((s) => { if (!all && s.id !== sheet.id) return s; const cells = {}; for (const [a, cell] of Object.entries(s.cells)) { const t = String(cell.v ?? ""); if (re.test(t)) { re.lastIndex = 0; n++; cells[a] = { ...cell, v: t.replace(re, r) }; } else cells[a] = cell; re.lastIndex = 0; } return { ...s, cells }; }) })); toast(`Replaced in ${n} cell${n === 1 ? "" : "s"}.`); }} /> : null}
       {modal && modal.type === "validation" ? <ValidationModal range={rangeA1(rng)} current={sheet.validation[activeAddr]} onClose={() => setModal(null)} onClear={() => { updSheet((s) => { const v = { ...s.validation }; forSel((r, c, a) => { delete v[a]; }); return { ...s, validation: v }; }); setModal(null); }} onSave={(list) => { updSheet((s) => { const v = { ...s.validation }; forSel((r, c, a) => { v[a] = list; }); return { ...s, validation: v }; }); toast("Dropdown added to " + rangeA1(rng) + "."); }} /> : null}
-      {modal && modal.type === "note" ? <NoteModal addr={activeAddr} current={(sheet.notes || {})[activeAddr]} onClose={() => setModal(null)} onSave={(t) => { const a = activeAddr; updSheet((s) => { const n = { ...(s.notes || {}) }; if (t.trim()) n[a] = { t: t.trim(), ts: Date.now() }; else delete n[a]; return { ...s, notes: n }; }); toast(t.trim() ? "Note saved on " + a + "." : "Note removed."); }} /> : null}
-      {modal && modal.type === "cellhist" ? <CellHistoryModal addr={activeAddr} entries={(wb.log || []).filter((x) => x.sid === sheet.id && x.addr === activeAddr)} onClose={() => setModal(null)} onRestore={(v) => { writeRaw(sheet.id, sel.ar, sel.ac, v); setModal(null); toast("Restored the earlier value of " + activeAddr + "."); }} /> : null}
+      {modal && modal.type === "note" ? <NoteModal whoName={whoName} addr={activeAddr} current={(sheet.notes || {})[activeAddr]} onClose={() => setModal(null)} onSave={(t) => { const a = activeAddr; updSheet((s) => { const n = { ...(s.notes || {}) }; if (t.trim()) n[a] = { t: t.trim(), ts: Date.now(), by: (team.me && team.me.id) || null }; else delete n[a]; return { ...s, notes: n }; }); toast(t.trim() ? "Note saved on " + a + "." : "Note removed."); }} /> : null}
+      {modal && modal.type === "cellhist" ? <CellHistoryModal whoName={whoName} addr={activeAddr} entries={(wb.log || []).filter((x) => x.sid === sheet.id && x.addr === activeAddr)} onClose={() => setModal(null)} onRestore={(v) => { writeRaw(sheet.id, sel.ar, sel.ac, v); setModal(null); toast("Restored the earlier value of " + activeAddr + "."); }} /> : null}
       {modal && modal.type === "viewcfg" && tbl ? <ViewConfigModal sheet={sheet} tbl={tbl} view={modal.view} onClose={() => setModal(null)} onSave={(v) => updSheet((s) => ({ ...s, views: s.views.map((x) => (x.id === v.id ? v : x)) }))} onDelete={(id) => updSheet((s) => ({ ...s, views: s.views.filter((x) => x.id !== id), activeView: s.activeView === id ? "grid" : s.activeView }))} /> : null}
       {modal && modal.type === "form" && tbl ? <FormModal sheet={sheet} values={comp.values} tbl={tbl} preset={modal.preset} onClose={() => setModal(null)} onSubmit={(vals) => { const r = addRecord(vals); toast("Added as row " + (r + 1) + "."); }} /> : null}
       {modal && modal.type === "automations" && tbl ? <AutomationsModal sheet={sheet} tbl={tbl} onClose={() => setModal(null)} onSave={(list) => { updSheet((s) => ({ ...s, automations: list })); toast(list.filter((a) => a.on).length + " automation(s) active on " + sheet.name + "."); }} /> : null}

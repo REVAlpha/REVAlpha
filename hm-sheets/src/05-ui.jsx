@@ -87,10 +87,11 @@ function Sparkline({ data, kind, w = 110, h = 18, color = "#c39a3e" }) {
 
 /* ---------- grid cell ---------- */
 const Cell = memo(function Cell(p) {
-  const { r, c, text, al, b, i, tc, fill, big, type, num, bool, spark, sparkKind, cfBg, cfBar, cfBarColor, selMask, active, hlColor, hlMask, xr, diff, tip, dd, handle, editor, stickyTop, stickyLeft, z, err, slider, api, w, note } = p;
+  const { r, c, text, al, b, i, tc, fill, big, type, num, bool, spark, sparkKind, cfBg, cfBar, cfBarColor, selMask, active, hlColor, hlMask, xr, diff, tip, dd, handle, editor, stickyTop, stickyLeft, z, err, slider, api, w, note, peer } = p;
   const shadows = [];
   if (hlColor) { if (hlMask & 2) shadows.push(`inset 0 2px 0 ${hlColor}`); if (hlMask & 4) shadows.push(`inset -2px 0 0 ${hlColor}`); if (hlMask & 8) shadows.push(`inset 0 -2px 0 ${hlColor}`); if (hlMask & 16) shadows.push(`inset 2px 0 0 ${hlColor}`); }
   if (selMask && !active) { const sc = "#c39a3e"; if (selMask & 2) shadows.push(`inset 0 2px 0 ${sc}`); if (selMask & 4) shadows.push(`inset -2px 0 0 ${sc}`); if (selMask & 8) shadows.push(`inset 0 -2px 0 ${sc}`); if (selMask & 16) shadows.push(`inset 2px 0 0 ${sc}`); }
+  if (peer) shadows.push(`inset 0 0 0 2px ${peer.color}`);
   if (active) shadows.push("inset 0 0 0 2px #b7791f");
   const layers = [];
   if (diff) layers.push(DIFF_COLORS[diff]); else if (xr) layers.push(XR_COLORS[xr]);
@@ -122,6 +123,7 @@ const Cell = memo(function Cell(p) {
       className={"relative border-b border-r border-slate-200 dark:border-slate-700/80 px-1.5 text-[13px] leading-none whitespace-nowrap overflow-hidden select-none " + fillCls + " " + (tc && TEXT_COLORS[tc] ? TEXT_COLORS[tc] : "text-slate-800 dark:text-slate-100") + (b ? " font-semibold" : "") + (i ? " italic" : "") + (big ? " text-[16px] font-display font-bold" : "")}>
       {cfBar ? <span className="pointer-events-none absolute inset-y-[4px] left-0 rounded-r-sm" style={{ width: (cfBar * 100).toFixed(1) + "%", background: cfBarColor }} /> : null}
       <span className={"relative flex h-full items-center gap-1 " + align}>{content}{dd && !editor ? <span data-act="dd" className="ml-auto shrink-0 cursor-pointer rounded p-[1px] text-slate-400 hover:bg-slate-200 hover:text-slate-700 dark:hover:bg-slate-700"><ChevronDown size={12} /></span> : null}</span>
+      {peer ? <span title={peer.name + (peer.editing ? " is editing" : " is here")} className="absolute right-0 top-0 z-[5] rounded-bl px-1 text-[9px] font-bold leading-[12px] text-white" style={{ background: peer.color }}>{peer.label}{peer.editing ? "…" : ""}</span> : null}
       {note ? <span aria-hidden="true" className="pointer-events-none absolute right-0 top-0 h-0 w-0 border-l-[7px] border-t-[7px] border-l-transparent border-t-amber-500" /> : null}
       {handle ? <span data-act="fill" title="Drag to fill" className="absolute bottom-[-1px] right-[-1px] z-10 h-[8px] w-[8px] cursor-crosshair border border-white bg-amber-600 dark:border-slate-900" /> : null}
     </td>
@@ -129,7 +131,7 @@ const Cell = memo(function Cell(p) {
 });
 
 /* ---------- grid ---------- */
-const Grid = memo(function Grid({ sheet, comp, sel, editing, editor, hlMap, xrMap, cfMap, diffMap, hidden, api, gridRef, scrollRef, onKeyDown, fillPreview, dark, onAddRows }) {
+const Grid = memo(function Grid({ peerMap, sheet, comp, sel, editing, editor, hlMap, xrMap, cfMap, diffMap, hidden, api, gridRef, scrollRef, onKeyDown, fillPreview, dark, onAddRows }) {
   const cols = sheet.cols; const rows = sheet.rows;
   const colW = (c) => sheet.colW[c] || DEFAULT_W; const rowH = (r) => sheet.rowH[r] || DEFAULT_H;
   const totalW = ROWHDR + Array.from({ length: cols }, (_, c) => colW(c)).reduce((a, b) => a + b, 0);
@@ -186,7 +188,7 @@ const Grid = memo(function Grid({ sheet, comp, sel, editing, editor, hlMap, xrMa
           cfBg={cf ? cf.bg || null : null} cfBar={cf ? cf.bar || 0 : 0} cfBarColor={cf ? cf.barColor || null : null}
           selMask={selMask} active={isActive} hlColor={hl ? hl.color : null} hlMask={hl ? hl.mask : 0}
           xr={xrMap ? xrMap.get(addr) || null : null} diff={df ? df.kind : null}
-          note={!!nt} tip={df ? `${df.kind === "add" ? "Added" : df.kind === "clear" ? "Cleared" : "Edited"}\nBefore: ${df.before === "" ? "(blank)" : df.before}\nNow: ${df.after === "" ? "(blank)" : df.after}` : isErr(v) && v.msg ? v.err + " — " + v.msg : nt ? "Note: " + nt.t : null}
+          peer={peerMap ? peerMap.get(addr) || null : null} note={!!nt} tip={df ? `${df.kind === "add" ? "Added" : df.kind === "clear" ? "Cleared" : "Edited"}\nBefore: ${df.before === "" ? "(blank)" : df.before}\nNow: ${df.after === "" ? "(blank)" : df.after}` : isErr(v) && v.msg ? v.err + " — " + v.msg : nt ? "Note: " + nt.t : null}
           dd={!!(sheet.validation && sheet.validation[addr])} handle={r === g.r2 && c === g.c2 && !editing}
           editor={isEditing ? editor : null} err={isErr(v)}
           stickyTop={stickyTop} stickyLeft={stickyLeft} z={stickyTop !== null && stickyLeft !== null ? 32 : stickyTop !== null ? 26 : 18} />
@@ -319,3 +321,33 @@ function ChartView({ data, chart, dark, height = 220 }) {
   return <div style={{ height }} className="w-full"><ResponsiveContainer width="100%" height="100%">{el}</ResponsiveContainer></div>;
 }
 const CHART_TYPES = [["bar", "Bar", BarChart3], ["line", "Line", LineIcon], ["area", "Area", AreaIcon], ["pie", "Pie", PieIcon], ["donut", "Donut", CircleDot], ["scatter", "Scatter", ScatterIcon]];
+
+/* ---------- team badge (connection + who is here) ---------- */
+function TeamBadge({ team, whoName }) {
+  const [open, setOpen] = useState(false);
+  const people = []; const seen = new Set();
+  for (const p of team.peers) { const id = p.by || (p.presence && p.presence.uid) || p.peer; if (seen.has(id)) continue; seen.add(id); people.push({ id, name: whoName(p.by || (p.presence && p.presence.uid)), color: (p.presence && p.presence.who && p.presence.who.c) || "#7c3aed", where: p.presence && p.presence.a }); }
+  const label = team.mode === "live" ? (team.canWrite ? (team.pending ? "Saving…" : "Live") : "View only") : team.mode === "empty" ? "Not shared" : team.mode === "connecting" ? "Connecting…" : team.mode === "slow" ? "Offline" : "This device";
+  const tone = team.mode === "live" ? (team.canWrite ? "text-emerald-700 dark:text-emerald-400" : "text-sky-700 dark:text-sky-400") : team.mode === "empty" ? "text-amber-700 dark:text-amber-400" : "text-slate-500";
+  const tip = team.mode === "live" ? "Team workspace: everyone who opens this page sees the same data, live." : team.mode === "local" ? "Saved in this browser only. Open the page in claude.ai to use the team workspace." : team.mode === "empty" ? "Nobody has shared a workbook to the team workspace yet." : team.mode === "slow" ? "The team workspace can't be reached right now." : "Connecting to the team workspace…";
+  return (
+    <div className="relative">
+      <button type="button" onClick={() => setOpen((o) => !o)} title={tip} aria-label={"Team: " + label} className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-md px-2 text-[12px] font-semibold hover:bg-slate-100 dark:hover:bg-slate-800">
+        {team.mode === "live" || team.mode === "empty" ? <Wifi size={14} className={tone} /> : <WifiOff size={14} className="text-slate-400" />}
+        <span className={"hidden lg:inline " + tone}>{label}</span>
+        {people.length ? <span className="flex -space-x-1.5">{people.slice(0, 4).map((p) => <span key={p.id} className="inline-flex h-5 w-5 items-center justify-center rounded-full text-[9px] font-bold text-white ring-2 ring-white dark:ring-slate-950" style={{ background: p.color }}>{p.name === "Someone" ? "?" : p.name.split(/\s+/).map((x) => x[0]).join("").slice(0, 2).toUpperCase()}</span>)}{people.length > 4 ? <span className="inline-flex h-5 items-center rounded-full bg-slate-200 px-1 text-[9px] font-bold text-slate-700 ring-2 ring-white dark:bg-slate-700 dark:text-slate-200 dark:ring-slate-950">+{people.length - 4}</span> : null}</span> : null}
+      </button>
+      {open ? (
+        <div className="absolute right-0 top-9 z-[70] w-64 rounded-lg border border-slate-200 bg-white p-3 text-[12.5px] shadow-xl dark:border-slate-700 dark:bg-slate-900" onMouseLeave={() => setOpen(false)}>
+          <div className={"font-semibold " + tone}>{label}</div>
+          <p className="mt-1 text-slate-500 dark:text-slate-400">{tip}</p>
+          <div className="mt-2 border-t border-slate-100 pt-2 dark:border-slate-800">
+            <div className="mb-1 text-[11px] font-semibold uppercase tracking-wider text-slate-400">Here now</div>
+            <div className="flex items-center gap-2"><span className="h-2 w-2 rounded-full bg-amber-500" /> You</div>
+            {people.map((p) => <div key={p.id} className="mt-1 flex items-center gap-2"><span className="h-2 w-2 rounded-full" style={{ background: p.color }} /><span className="flex-1 truncate">{p.name}</span>{p.where ? <span className="font-mono text-[11px] text-slate-400">{p.where}</span> : null}</div>)}
+            {!people.length ? <div className="mt-1 text-slate-400">Nobody else right now.</div> : null}
+          </div>
+        </div>) : null}
+    </div>
+  );
+}

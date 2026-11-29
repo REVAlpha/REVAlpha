@@ -13,6 +13,6 @@ import {
   AlertTriangle, CircleDot, Info, Check, Replace, ListFilter, PaintBucket, Type, Gauge, Camera, Eye, EyeOff,
   LayoutPanelLeft, PanelBottom, PanelRight, Command, Keyboard, CornerDownLeft, Image as ImageIcon, LineChart as LineIcon,
   PieChart as PieIcon, AreaChart as AreaIcon, ScatterChart as ScatterIcon, Calculator, Snowflake, Split, CopyMinus, Highlighter,
-  ArrowDownToLine, Languages, Zap, CalendarDays, StickyNote, ListOrdered, Kanban, GanttChart, LayoutGrid, Settings2, ClipboardList, Workflow, ChevronLeft, ExternalLink,
+  ArrowDownToLine, Languages, Zap, CalendarDays, StickyNote, ListOrdered, Kanban, GanttChart, LayoutGrid, Settings2, ClipboardList, Workflow, ChevronLeft, ExternalLink, Users, Wifi, WifiOff, CloudUpload,
 } from "lucide-react";
 import * as XLSX from "xlsx-js-style";

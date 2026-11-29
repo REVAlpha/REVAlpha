@@ -352,7 +352,7 @@ function AuditPanel({ issues, onJump, onFix, onRescan, ranAt }) {
 }
 
 /* ---------- snapshots ---------- */
-function SnapshotsPanel({ wb, diffId, setDiffId, onSave, onRestore, onDelete, activeSheetId, onJump }) {
+function SnapshotsPanel({ wb, diffId, setDiffId, onSave, onRestore, onDelete, activeSheetId, onJump, whoName }) {
   const [name, setName] = useState("");
   const active = wb.sheets.find((s) => s.id === activeSheetId);
   return (
@@ -366,13 +366,13 @@ function SnapshotsPanel({ wb, diffId, setDiffId, onSave, onRestore, onDelete, ac
         {diffId ? <div className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-md bg-slate-50 px-2.5 py-2 text-[11.5px] dark:bg-slate-800/60"><span className="font-semibold text-slate-700 dark:text-slate-200">Diff on</span><span className="inline-flex items-center gap-1"><span className="h-3 w-3 rounded-sm" style={{ background: DIFF_COLORS.add }} /> added</span><span className="inline-flex items-center gap-1"><span className="h-3 w-3 rounded-sm" style={{ background: DIFF_COLORS.edit }} /> edited</span><span className="inline-flex items-center gap-1"><span className="h-3 w-3 rounded-sm" style={{ background: DIFF_COLORS.clear }} /> cleared</span><span className="text-slate-500">Hover a cell for before/now.</span></div> : null}
         {!wb.snapshots.length ? <p className="text-[12.5px] text-slate-500">No checkpoints yet. Save one before a big change, then edit freely.</p> : null}
         {[...wb.snapshots].reverse().map((sn) => {
-          const snSheet = sn.sheets.find((s) => s.id === activeSheetId); const d = active && snSheet ? diffSheet(snSheet, active) : null;
+          const snSheet = sn.sheets ? sn.sheets.find((s) => s.id === activeSheetId) : null; const d = active && snSheet ? diffSheet(snSheet, active) : null;
           const counts = { add: 0, edit: 0, clear: 0 }; if (d) for (const x of d.values()) counts[x.kind]++;
           const on = diffId === sn.id;
           return (
             <div key={sn.id} className={"rounded-lg border p-2.5 " + (on ? "border-amber-400 bg-amber-50/60 dark:border-amber-600 dark:bg-amber-900/10" : "border-slate-200 dark:border-slate-700")}>
               <div className="flex items-baseline gap-2"><span className="text-[13px] font-semibold text-slate-800 dark:text-slate-100">{sn.name}</span><span className="ml-auto text-[11px] text-slate-400">{new Date(sn.ts).toLocaleString("en-IN", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" })}</span></div>
-              <div className="mt-0.5 text-[11.5px] text-slate-500">{d ? (d.size ? `This sheet: ${counts.add} added, ${counts.edit} edited, ${counts.clear} cleared` : "This sheet matches the checkpoint") : "This sheet did not exist then"}</div>
+              <div className="mt-0.5 text-[11.5px] text-slate-500">{!sn.sheets ? "Stored in the team workspace. Diff or Restore loads it." : d ? (d.size ? `This sheet: ${counts.add} added, ${counts.edit} edited, ${counts.clear} cleared` : "This sheet matches the checkpoint") : "This sheet did not exist then"}{sn.by && whoName ? " · saved by " + whoName(sn.by) : ""}</div>
               <div className="mt-2 flex gap-1.5">
                 <Btn onClick={() => setDiffId(on ? null : sn.id)} className={on ? "!border-amber-500 !text-amber-800 dark:!text-amber-300" : ""}><GitCompare size={13} /> {on ? "Hide diff" : "Diff"}</Btn>
                 <Btn onClick={() => onRestore(sn.id)}><RotateCcw size={13} /> Restore</Btn>
@@ -382,11 +382,11 @@ function SnapshotsPanel({ wb, diffId, setDiffId, onSave, onRestore, onDelete, ac
           );
         })}
         <div className="border-t border-slate-200 pt-3 dark:border-slate-800">
-          <div className="mb-1.5 flex items-center gap-2"><ListOrdered size={14} className="text-amber-600" /><span className="text-[12.5px] font-semibold text-slate-800 dark:text-slate-100">Recent edits</span><span className="ml-auto text-[11px] text-slate-400">this browser · last {Math.min(60, (wb.log || []).length)}</span></div>
+          <div className="mb-1.5 flex items-center gap-2"><ListOrdered size={14} className="text-amber-600" /><span className="text-[12.5px] font-semibold text-slate-800 dark:text-slate-100">Recent edits</span><span className="ml-auto text-[11px] text-slate-400">last {Math.min(60, (wb.log || []).length)}</span></div>
           {!(wb.log || []).length ? <p className="text-[12.5px] text-slate-500">Edits you make are listed here with the old and new value.</p> :
             <div className="space-y-1">{[...(wb.log || [])].reverse().slice(0, 60).map((x, i) => { const sh = wb.sheets.find((s) => s.id === x.sid); return (
               <button key={i} type="button" disabled={!x.addr || !sh} onClick={() => x.addr && sh && onJump(x.sid, x.addr)} className="flex w-full items-baseline gap-2 rounded px-1.5 py-1 text-left text-[12px] hover:bg-slate-50 disabled:hover:bg-transparent dark:hover:bg-slate-800">
-                <span className="w-[42px] shrink-0 tabular-nums text-slate-400">{new Date(x.ts).toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit" })}</span>
+                <span className="w-[42px] shrink-0 tabular-nums text-slate-400">{new Date(x.ts).toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit" })}</span>{x.by && whoName ? <span className="max-w-[70px] shrink-0 truncate font-medium text-slate-500 dark:text-slate-400">{whoName(x.by)}</span> : null}
                 {x.ev ? <span className="min-w-0 flex-1 truncate italic text-slate-600 dark:text-slate-300">{x.a}</span> : <><span className="shrink-0 font-mono text-sky-700 dark:text-sky-400">{x.sid === activeSheetId ? "" : (sh ? sh.name : "?") + "!"}{x.addr}</span><span className="min-w-0 flex-1 truncate text-slate-600 dark:text-slate-300"><span className="text-rose-600 line-through decoration-rose-300 dark:text-rose-400">{x.b || "(blank)"}</span> → {x.a || "(blank)"}</span></>}
               </button>); })}</div>}
         </div>
@@ -395,26 +395,26 @@ function SnapshotsPanel({ wb, diffId, setDiffId, onSave, onRestore, onDelete, ac
   );
 }
 
-function NoteModal({ addr, current, onSave, onClose }) {
+function NoteModal({ addr, current, onSave, onClose, whoName }) {
   const [t, setT] = useState(current ? current.t : "");
   return (
     <Modal title={"Note · " + addr} icon={StickyNote} onClose={onClose} footer={<>{current ? <Btn onClick={() => { onSave(""); onClose(); }}>Delete note</Btn> : null}<Btn primary onClick={() => { onSave(t); onClose(); }}>Save note</Btn></>}>
       <textarea id="note-text" autoFocus value={t} onChange={(e) => setT(e.target.value)} rows={5} className={inputCls + " h-auto py-2"} placeholder="e.g. Rate dropped after the Diwali promo ended" />
-      <div className="mt-1.5 text-[11.5px] text-slate-500">{current && current.ts ? "Last edited " + new Date(current.ts).toLocaleString("en-IN", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" }) + ". " : ""}Notes show as a gold corner on the cell and export to Excel as comments.</div>
+      <div className="mt-1.5 text-[11.5px] text-slate-500">{current && current.ts ? "Last edited " + (current.by && whoName ? "by " + whoName(current.by) + " " : "") + new Date(current.ts).toLocaleString("en-IN", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" }) + ". " : ""}Notes show as a gold corner on the cell and export to Excel as comments.</div>
     </Modal>
   );
 }
-function CellHistoryModal({ addr, entries, onRestore, onClose }) {
+function CellHistoryModal({ addr, entries, onRestore, onClose, whoName }) {
   return (
     <Modal title={"Edit history · " + addr} icon={ListOrdered} onClose={onClose}>
       {!entries.length ? <p className="text-[13px] text-slate-500">No edits recorded for this cell in this browser yet.</p> :
         <div className="space-y-1.5">{[...entries].reverse().map((x, i) => (
           <div key={i} className="flex items-center gap-2 rounded-md border border-slate-200 px-2.5 py-1.5 text-[12.5px] dark:border-slate-700">
-            <span className="w-[92px] shrink-0 tabular-nums text-slate-400">{new Date(x.ts).toLocaleString("en-IN", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" })}</span>
+            <span className="w-[92px] shrink-0 tabular-nums text-slate-400">{new Date(x.ts).toLocaleString("en-IN", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" })}</span>{x.by && whoName ? <span className="w-[72px] shrink-0 truncate font-medium text-slate-500">{whoName(x.by)}</span> : null}
             <span className="min-w-0 flex-1 break-all"><span className="text-rose-600 line-through decoration-rose-300 dark:text-rose-400">{x.b || "(blank)"}</span> → <span className="font-medium">{x.a || "(blank)"}</span></span>
             <button type="button" onClick={() => onRestore(x.b)} className="shrink-0 rounded px-1.5 py-0.5 text-[11.5px] font-semibold text-amber-700 hover:bg-amber-50 dark:text-amber-400 dark:hover:bg-slate-800">Restore old</button>
           </div>))}</div>}
-      <p className="mt-3 text-[11.5px] text-slate-500">History is kept in this browser with the workbook (last 500 edits across all sheets).</p>
+      <p className="mt-3 text-[11.5px] text-slate-500">Last 500 edits across all sheets. In the team workspace this includes everyone's edits from the last 14 days.</p>
     </Modal>
   );
 }

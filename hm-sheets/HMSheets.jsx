@@ -13,7 +13,7 @@ import {
   AlertTriangle, CircleDot, Info, Check, Replace, ListFilter, PaintBucket, Type, Gauge, Camera, Eye, EyeOff,
   LayoutPanelLeft, PanelBottom, PanelRight, Command, Keyboard, CornerDownLeft, Image as ImageIcon, LineChart as LineIcon,
   PieChart as PieIcon, AreaChart as AreaIcon, ScatterChart as ScatterIcon, Calculator, Snowflake, Split, CopyMinus, Highlighter,
-  ArrowDownToLine, Languages, Zap, CalendarDays, StickyNote, ListOrdered, Kanban, GanttChart, LayoutGrid, Settings2, ClipboardList, Workflow, ChevronLeft, ExternalLink,
+  ArrowDownToLine, Languages, Zap, CalendarDays, StickyNote, ListOrdered, Kanban, GanttChart, LayoutGrid, Settings2, ClipboardList, Workflow, ChevronLeft, ExternalLink, Users, Wifi, WifiOff, CloudUpload,
 } from "lucide-react";
 import * as XLSX from "xlsx-js-style";
 /* =====================================================================
@@ -1983,10 +1983,11 @@ function Sparkline({ data, kind, w = 110, h = 18, color = "#c39a3e" }) {
 
 /* ---------- grid cell ---------- */
 const Cell = memo(function Cell(p) {
-  const { r, c, text, al, b, i, tc, fill, big, type, num, bool, spark, sparkKind, cfBg, cfBar, cfBarColor, selMask, active, hlColor, hlMask, xr, diff, tip, dd, handle, editor, stickyTop, stickyLeft, z, err, slider, api, w, note } = p;
+  const { r, c, text, al, b, i, tc, fill, big, type, num, bool, spark, sparkKind, cfBg, cfBar, cfBarColor, selMask, active, hlColor, hlMask, xr, diff, tip, dd, handle, editor, stickyTop, stickyLeft, z, err, slider, api, w, note, peer } = p;
   const shadows = [];
   if (hlColor) { if (hlMask & 2) shadows.push(`inset 0 2px 0 ${hlColor}`); if (hlMask & 4) shadows.push(`inset -2px 0 0 ${hlColor}`); if (hlMask & 8) shadows.push(`inset 0 -2px 0 ${hlColor}`); if (hlMask & 16) shadows.push(`inset 2px 0 0 ${hlColor}`); }
   if (selMask && !active) { const sc = "#c39a3e"; if (selMask & 2) shadows.push(`inset 0 2px 0 ${sc}`); if (selMask & 4) shadows.push(`inset -2px 0 0 ${sc}`); if (selMask & 8) shadows.push(`inset 0 -2px 0 ${sc}`); if (selMask & 16) shadows.push(`inset 2px 0 0 ${sc}`); }
+  if (peer) shadows.push(`inset 0 0 0 2px ${peer.color}`);
   if (active) shadows.push("inset 0 0 0 2px #b7791f");
   const layers = [];
   if (diff) layers.push(DIFF_COLORS[diff]); else if (xr) layers.push(XR_COLORS[xr]);
@@ -2018,6 +2019,7 @@ const Cell = memo(function Cell(p) {
       className={"relative border-b border-r border-slate-200 dark:border-slate-700/80 px-1.5 text-[13px] leading-none whitespace-nowrap overflow-hidden select-none " + fillCls + " " + (tc && TEXT_COLORS[tc] ? TEXT_COLORS[tc] : "text-slate-800 dark:text-slate-100") + (b ? " font-semibold" : "") + (i ? " italic" : "") + (big ? " text-[16px] font-display font-bold" : "")}>
       {cfBar ? <span className="pointer-events-none absolute inset-y-[4px] left-0 rounded-r-sm" style={{ width: (cfBar * 100).toFixed(1) + "%", background: cfBarColor }} /> : null}
       <span className={"relative flex h-full items-center gap-1 " + align}>{content}{dd && !editor ? <span data-act="dd" className="ml-auto shrink-0 cursor-pointer rounded p-[1px] text-slate-400 hover:bg-slate-200 hover:text-slate-700 dark:hover:bg-slate-700"><ChevronDown size={12} /></span> : null}</span>
+      {peer ? <span title={peer.name + (peer.editing ? " is editing" : " is here")} className="absolute right-0 top-0 z-[5] rounded-bl px-1 text-[9px] font-bold leading-[12px] text-white" style={{ background: peer.color }}>{peer.label}{peer.editing ? "…" : ""}</span> : null}
       {note ? <span aria-hidden="true" className="pointer-events-none absolute right-0 top-0 h-0 w-0 border-l-[7px] border-t-[7px] border-l-transparent border-t-amber-500" /> : null}
       {handle ? <span data-act="fill" title="Drag to fill" className="absolute bottom-[-1px] right-[-1px] z-10 h-[8px] w-[8px] cursor-crosshair border border-white bg-amber-600 dark:border-slate-900" /> : null}
     </td>
@@ -2025,7 +2027,7 @@ const Cell = memo(function Cell(p) {
 });
 
 /* ---------- grid ---------- */
-const Grid = memo(function Grid({ sheet, comp, sel, editing, editor, hlMap, xrMap, cfMap, diffMap, hidden, api, gridRef, scrollRef, onKeyDown, fillPreview, dark, onAddRows }) {
+const Grid = memo(function Grid({ peerMap, sheet, comp, sel, editing, editor, hlMap, xrMap, cfMap, diffMap, hidden, api, gridRef, scrollRef, onKeyDown, fillPreview, dark, onAddRows }) {
   const cols = sheet.cols; const rows = sheet.rows;
   const colW = (c) => sheet.colW[c] || DEFAULT_W; const rowH = (r) => sheet.rowH[r] || DEFAULT_H;
   const totalW = ROWHDR + Array.from({ length: cols }, (_, c) => colW(c)).reduce((a, b) => a + b, 0);
@@ -2082,7 +2084,7 @@ const Grid = memo(function Grid({ sheet, comp, sel, editing, editor, hlMap, xrMa
           cfBg={cf ? cf.bg || null : null} cfBar={cf ? cf.bar || 0 : 0} cfBarColor={cf ? cf.barColor || null : null}
           selMask={selMask} active={isActive} hlColor={hl ? hl.color : null} hlMask={hl ? hl.mask : 0}
           xr={xrMap ? xrMap.get(addr) || null : null} diff={df ? df.kind : null}
-          note={!!nt} tip={df ? `${df.kind === "add" ? "Added" : df.kind === "clear" ? "Cleared" : "Edited"}\nBefore: ${df.before === "" ? "(blank)" : df.before}\nNow: ${df.after === "" ? "(blank)" : df.after}` : isErr(v) && v.msg ? v.err + " — " + v.msg : nt ? "Note: " + nt.t : null}
+          peer={peerMap ? peerMap.get(addr) || null : null} note={!!nt} tip={df ? `${df.kind === "add" ? "Added" : df.kind === "clear" ? "Cleared" : "Edited"}\nBefore: ${df.before === "" ? "(blank)" : df.before}\nNow: ${df.after === "" ? "(blank)" : df.after}` : isErr(v) && v.msg ? v.err + " — " + v.msg : nt ? "Note: " + nt.t : null}
           dd={!!(sheet.validation && sheet.validation[addr])} handle={r === g.r2 && c === g.c2 && !editing}
           editor={isEditing ? editor : null} err={isErr(v)}
           stickyTop={stickyTop} stickyLeft={stickyLeft} z={stickyTop !== null && stickyLeft !== null ? 32 : stickyTop !== null ? 26 : 18} />
@@ -2215,6 +2217,36 @@ function ChartView({ data, chart, dark, height = 220 }) {
   return <div style={{ height }} className="w-full"><ResponsiveContainer width="100%" height="100%">{el}</ResponsiveContainer></div>;
 }
 const CHART_TYPES = [["bar", "Bar", BarChart3], ["line", "Line", LineIcon], ["area", "Area", AreaIcon], ["pie", "Pie", PieIcon], ["donut", "Donut", CircleDot], ["scatter", "Scatter", ScatterIcon]];
+
+/* ---------- team badge (connection + who is here) ---------- */
+function TeamBadge({ team, whoName }) {
+  const [open, setOpen] = useState(false);
+  const people = []; const seen = new Set();
+  for (const p of team.peers) { const id = p.by || (p.presence && p.presence.uid) || p.peer; if (seen.has(id)) continue; seen.add(id); people.push({ id, name: whoName(p.by || (p.presence && p.presence.uid)), color: (p.presence && p.presence.who && p.presence.who.c) || "#7c3aed", where: p.presence && p.presence.a }); }
+  const label = team.mode === "live" ? (team.canWrite ? (team.pending ? "Saving…" : "Live") : "View only") : team.mode === "empty" ? "Not shared" : team.mode === "connecting" ? "Connecting…" : team.mode === "slow" ? "Offline" : "This device";
+  const tone = team.mode === "live" ? (team.canWrite ? "text-emerald-700 dark:text-emerald-400" : "text-sky-700 dark:text-sky-400") : team.mode === "empty" ? "text-amber-700 dark:text-amber-400" : "text-slate-500";
+  const tip = team.mode === "live" ? "Team workspace: everyone who opens this page sees the same data, live." : team.mode === "local" ? "Saved in this browser only. Open the page in claude.ai to use the team workspace." : team.mode === "empty" ? "Nobody has shared a workbook to the team workspace yet." : team.mode === "slow" ? "The team workspace can't be reached right now." : "Connecting to the team workspace…";
+  return (
+    <div className="relative">
+      <button type="button" onClick={() => setOpen((o) => !o)} title={tip} aria-label={"Team: " + label} className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-md px-2 text-[12px] font-semibold hover:bg-slate-100 dark:hover:bg-slate-800">
+        {team.mode === "live" || team.mode === "empty" ? <Wifi size={14} className={tone} /> : <WifiOff size={14} className="text-slate-400" />}
+        <span className={"hidden lg:inline " + tone}>{label}</span>
+        {people.length ? <span className="flex -space-x-1.5">{people.slice(0, 4).map((p) => <span key={p.id} className="inline-flex h-5 w-5 items-center justify-center rounded-full text-[9px] font-bold text-white ring-2 ring-white dark:ring-slate-950" style={{ background: p.color }}>{p.name === "Someone" ? "?" : p.name.split(/\s+/).map((x) => x[0]).join("").slice(0, 2).toUpperCase()}</span>)}{people.length > 4 ? <span className="inline-flex h-5 items-center rounded-full bg-slate-200 px-1 text-[9px] font-bold text-slate-700 ring-2 ring-white dark:bg-slate-700 dark:text-slate-200 dark:ring-slate-950">+{people.length - 4}</span> : null}</span> : null}
+      </button>
+      {open ? (
+        <div className="absolute right-0 top-9 z-[70] w-64 rounded-lg border border-slate-200 bg-white p-3 text-[12.5px] shadow-xl dark:border-slate-700 dark:bg-slate-900" onMouseLeave={() => setOpen(false)}>
+          <div className={"font-semibold " + tone}>{label}</div>
+          <p className="mt-1 text-slate-500 dark:text-slate-400">{tip}</p>
+          <div className="mt-2 border-t border-slate-100 pt-2 dark:border-slate-800">
+            <div className="mb-1 text-[11px] font-semibold uppercase tracking-wider text-slate-400">Here now</div>
+            <div className="flex items-center gap-2"><span className="h-2 w-2 rounded-full bg-amber-500" /> You</div>
+            {people.map((p) => <div key={p.id} className="mt-1 flex items-center gap-2"><span className="h-2 w-2 rounded-full" style={{ background: p.color }} /><span className="flex-1 truncate">{p.name}</span>{p.where ? <span className="font-mono text-[11px] text-slate-400">{p.where}</span> : null}</div>)}
+            {!people.length ? <div className="mt-1 text-slate-400">Nobody else right now.</div> : null}
+          </div>
+        </div>) : null}
+    </div>
+  );
+}
 /* =====================================================================
  * Section 6: palette, drawers, modals, X-Ray, Boss Mode
  * ===================================================================== */
@@ -2569,7 +2601,7 @@ function AuditPanel({ issues, onJump, onFix, onRescan, ranAt }) {
 }
 
 /* ---------- snapshots ---------- */
-function SnapshotsPanel({ wb, diffId, setDiffId, onSave, onRestore, onDelete, activeSheetId, onJump }) {
+function SnapshotsPanel({ wb, diffId, setDiffId, onSave, onRestore, onDelete, activeSheetId, onJump, whoName }) {
   const [name, setName] = useState("");
   const active = wb.sheets.find((s) => s.id === activeSheetId);
   return (
@@ -2583,13 +2615,13 @@ function SnapshotsPanel({ wb, diffId, setDiffId, onSave, onRestore, onDelete, ac
         {diffId ? <div className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-md bg-slate-50 px-2.5 py-2 text-[11.5px] dark:bg-slate-800/60"><span className="font-semibold text-slate-700 dark:text-slate-200">Diff on</span><span className="inline-flex items-center gap-1"><span className="h-3 w-3 rounded-sm" style={{ background: DIFF_COLORS.add }} /> added</span><span className="inline-flex items-center gap-1"><span className="h-3 w-3 rounded-sm" style={{ background: DIFF_COLORS.edit }} /> edited</span><span className="inline-flex items-center gap-1"><span className="h-3 w-3 rounded-sm" style={{ background: DIFF_COLORS.clear }} /> cleared</span><span className="text-slate-500">Hover a cell for before/now.</span></div> : null}
         {!wb.snapshots.length ? <p className="text-[12.5px] text-slate-500">No checkpoints yet. Save one before a big change, then edit freely.</p> : null}
         {[...wb.snapshots].reverse().map((sn) => {
-          const snSheet = sn.sheets.find((s) => s.id === activeSheetId); const d = active && snSheet ? diffSheet(snSheet, active) : null;
+          const snSheet = sn.sheets ? sn.sheets.find((s) => s.id === activeSheetId) : null; const d = active && snSheet ? diffSheet(snSheet, active) : null;
           const counts = { add: 0, edit: 0, clear: 0 }; if (d) for (const x of d.values()) counts[x.kind]++;
           const on = diffId === sn.id;
           return (
             <div key={sn.id} className={"rounded-lg border p-2.5 " + (on ? "border-amber-400 bg-amber-50/60 dark:border-amber-600 dark:bg-amber-900/10" : "border-slate-200 dark:border-slate-700")}>
               <div className="flex items-baseline gap-2"><span className="text-[13px] font-semibold text-slate-800 dark:text-slate-100">{sn.name}</span><span className="ml-auto text-[11px] text-slate-400">{new Date(sn.ts).toLocaleString("en-IN", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" })}</span></div>
-              <div className="mt-0.5 text-[11.5px] text-slate-500">{d ? (d.size ? `This sheet: ${counts.add} added, ${counts.edit} edited, ${counts.clear} cleared` : "This sheet matches the checkpoint") : "This sheet did not exist then"}</div>
+              <div className="mt-0.5 text-[11.5px] text-slate-500">{!sn.sheets ? "Stored in the team workspace. Diff or Restore loads it." : d ? (d.size ? `This sheet: ${counts.add} added, ${counts.edit} edited, ${counts.clear} cleared` : "This sheet matches the checkpoint") : "This sheet did not exist then"}{sn.by && whoName ? " · saved by " + whoName(sn.by) : ""}</div>
               <div className="mt-2 flex gap-1.5">
                 <Btn onClick={() => setDiffId(on ? null : sn.id)} className={on ? "!border-amber-500 !text-amber-800 dark:!text-amber-300" : ""}><GitCompare size={13} /> {on ? "Hide diff" : "Diff"}</Btn>
                 <Btn onClick={() => onRestore(sn.id)}><RotateCcw size={13} /> Restore</Btn>
@@ -2599,11 +2631,11 @@ function SnapshotsPanel({ wb, diffId, setDiffId, onSave, onRestore, onDelete, ac
           );
         })}
         <div className="border-t border-slate-200 pt-3 dark:border-slate-800">
-          <div className="mb-1.5 flex items-center gap-2"><ListOrdered size={14} className="text-amber-600" /><span className="text-[12.5px] font-semibold text-slate-800 dark:text-slate-100">Recent edits</span><span className="ml-auto text-[11px] text-slate-400">this browser · last {Math.min(60, (wb.log || []).length)}</span></div>
+          <div className="mb-1.5 flex items-center gap-2"><ListOrdered size={14} className="text-amber-600" /><span className="text-[12.5px] font-semibold text-slate-800 dark:text-slate-100">Recent edits</span><span className="ml-auto text-[11px] text-slate-400">last {Math.min(60, (wb.log || []).length)}</span></div>
           {!(wb.log || []).length ? <p className="text-[12.5px] text-slate-500">Edits you make are listed here with the old and new value.</p> :
             <div className="space-y-1">{[...(wb.log || [])].reverse().slice(0, 60).map((x, i) => { const sh = wb.sheets.find((s) => s.id === x.sid); return (
               <button key={i} type="button" disabled={!x.addr || !sh} onClick={() => x.addr && sh && onJump(x.sid, x.addr)} className="flex w-full items-baseline gap-2 rounded px-1.5 py-1 text-left text-[12px] hover:bg-slate-50 disabled:hover:bg-transparent dark:hover:bg-slate-800">
-                <span className="w-[42px] shrink-0 tabular-nums text-slate-400">{new Date(x.ts).toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit" })}</span>
+                <span className="w-[42px] shrink-0 tabular-nums text-slate-400">{new Date(x.ts).toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit" })}</span>{x.by && whoName ? <span className="max-w-[70px] shrink-0 truncate font-medium text-slate-500 dark:text-slate-400">{whoName(x.by)}</span> : null}
                 {x.ev ? <span className="min-w-0 flex-1 truncate italic text-slate-600 dark:text-slate-300">{x.a}</span> : <><span className="shrink-0 font-mono text-sky-700 dark:text-sky-400">{x.sid === activeSheetId ? "" : (sh ? sh.name : "?") + "!"}{x.addr}</span><span className="min-w-0 flex-1 truncate text-slate-600 dark:text-slate-300"><span className="text-rose-600 line-through decoration-rose-300 dark:text-rose-400">{x.b || "(blank)"}</span> → {x.a || "(blank)"}</span></>}
               </button>); })}</div>}
         </div>
@@ -2612,26 +2644,26 @@ function SnapshotsPanel({ wb, diffId, setDiffId, onSave, onRestore, onDelete, ac
   );
 }
 
-function NoteModal({ addr, current, onSave, onClose }) {
+function NoteModal({ addr, current, onSave, onClose, whoName }) {
   const [t, setT] = useState(current ? current.t : "");
   return (
     <Modal title={"Note · " + addr} icon={StickyNote} onClose={onClose} footer={<>{current ? <Btn onClick={() => { onSave(""); onClose(); }}>Delete note</Btn> : null}<Btn primary onClick={() => { onSave(t); onClose(); }}>Save note</Btn></>}>
       <textarea id="note-text" autoFocus value={t} onChange={(e) => setT(e.target.value)} rows={5} className={inputCls + " h-auto py-2"} placeholder="e.g. Rate dropped after the Diwali promo ended" />
-      <div className="mt-1.5 text-[11.5px] text-slate-500">{current && current.ts ? "Last edited " + new Date(current.ts).toLocaleString("en-IN", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" }) + ". " : ""}Notes show as a gold corner on the cell and export to Excel as comments.</div>
+      <div className="mt-1.5 text-[11.5px] text-slate-500">{current && current.ts ? "Last edited " + (current.by && whoName ? "by " + whoName(current.by) + " " : "") + new Date(current.ts).toLocaleString("en-IN", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" }) + ". " : ""}Notes show as a gold corner on the cell and export to Excel as comments.</div>
     </Modal>
   );
 }
-function CellHistoryModal({ addr, entries, onRestore, onClose }) {
+function CellHistoryModal({ addr, entries, onRestore, onClose, whoName }) {
   return (
     <Modal title={"Edit history · " + addr} icon={ListOrdered} onClose={onClose}>
       {!entries.length ? <p className="text-[13px] text-slate-500">No edits recorded for this cell in this browser yet.</p> :
         <div className="space-y-1.5">{[...entries].reverse().map((x, i) => (
           <div key={i} className="flex items-center gap-2 rounded-md border border-slate-200 px-2.5 py-1.5 text-[12.5px] dark:border-slate-700">
-            <span className="w-[92px] shrink-0 tabular-nums text-slate-400">{new Date(x.ts).toLocaleString("en-IN", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" })}</span>
+            <span className="w-[92px] shrink-0 tabular-nums text-slate-400">{new Date(x.ts).toLocaleString("en-IN", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" })}</span>{x.by && whoName ? <span className="w-[72px] shrink-0 truncate font-medium text-slate-500">{whoName(x.by)}</span> : null}
             <span className="min-w-0 flex-1 break-all"><span className="text-rose-600 line-through decoration-rose-300 dark:text-rose-400">{x.b || "(blank)"}</span> → <span className="font-medium">{x.a || "(blank)"}</span></span>
             <button type="button" onClick={() => onRestore(x.b)} className="shrink-0 rounded px-1.5 py-0.5 text-[11.5px] font-semibold text-amber-700 hover:bg-amber-50 dark:text-amber-400 dark:hover:bg-slate-800">Restore old</button>
           </div>))}</div>}
-      <p className="mt-3 text-[11.5px] text-slate-500">History is kept in this browser with the workbook (last 500 edits across all sheets).</p>
+      <p className="mt-3 text-[11.5px] text-slate-500">Last 500 edits across all sheets. In the team workspace this includes everyone's edits from the last 14 days.</p>
     </Modal>
   );
 }
@@ -3288,6 +3320,256 @@ function AIFillModal({ sheet, values, tbl, onApply, onClose }) {
   );
 }
 /* =====================================================================
+ * Section 6c: team workspace — workbook diff/undo deltas and the shared
+ * database sync engine (claude.ai `db` capability).
+ *
+ * Store layout (all JSON documents, at most 256 KiB each):
+ *   hm/meta                     {title, names, order, ts, by}
+ *   sheets/<sid>                sheet settings (no cells / notes / pages)
+ *   cells/<sid>~<k>             {sid, k, cells: {A1: [raw, style|0] | null}}  rows k*100 … k*100+99
+ *   notes/<sid>                 {notes: {A1: {t, ts, by} | null}}
+ *   pages/<sid>                 {pages: {key: {body, ts, by} | null}}
+ *   snaps/<id>                  {name, ts, by, names, sheets:[settings]}
+ *   snapcells/<id>~<sid>~<k>    {snap, sid, k, cells}
+ *   logs/<userId>~<yyyymmdd>    {by, day, entries:[…]}   one writer per document
+ * Cell edits are merged per cell with update(); arrays and null replace
+ * whole fields, so two people editing different cells of a block both win.
+ * ===================================================================== */
+const CHUNK = 100;
+const CFG_KEYS = ["name", "colW", "rowH", "rows", "cols", "freezeRow", "freezeCol", "cf", "validation", "sliders", "charts", "views", "automations"];
+const LOCAL_KEYS = ["activeView", "filter"];
+const chunkOf = (addr) => { const p = parseA1(addr); return p ? Math.floor(p.r / CHUNK) : 0; };
+const encCell = (cell) => (cell ? [cell.v === undefined ? "" : cell.v, cell.s && Object.keys(cell.s).length ? cell.s : 0] : null);
+const decCell = (a) => (Array.isArray(a) ? (a[1] ? { v: a[0], s: a[1] } : { v: a[0] }) : null);
+const cfgOf = (s) => { const o = {}; for (const k of CFG_KEYS) if (s[k] !== undefined) o[k] = s[k]; return o; };
+const dayKey = (ts) => { const d = new Date(ts); return d.getFullYear() + String(d.getMonth() + 1).padStart(2, "0") + String(d.getDate()).padStart(2, "0"); };
+
+/* ---------- deltas: what a change touched (drives selective undo + sync) ---------- */
+function diffMapKeys(a, b, into) {
+  a = a || {}; b = b || {}; if (a === b) return;
+  for (const k in b) if (a[k] !== b[k]) into.add(k);
+  for (const k in a) if (!(k in b)) into.add(k);
+}
+function diffWb(a, b) {
+  const d = { meta: a.title !== b.title || a.names !== b.names, order: a.sheets.map((s) => s.id).join("|") !== b.sheets.map((s) => s.id).join("|"), sheets: new Map(), snaps: a.snapshots !== b.snapshots, empty: true };
+  const am = new Map(a.sheets.map((s) => [s.id, s])); const bm = new Map(b.sheets.map((s) => [s.id, s]));
+  for (const id of new Set([...am.keys(), ...bm.keys()])) {
+    const x = am.get(id), y = bm.get(id); if (x === y) continue;
+    const e = { added: !x, removed: !y, cfg: new Set(), local: new Set(), addrs: new Set(), notes: new Set(), pages: new Set() };
+    if (x && y) {
+      for (const k of CFG_KEYS) if (x[k] !== y[k]) e.cfg.add(k);
+      for (const k of LOCAL_KEYS) if (x[k] !== y[k]) e.local.add(k);
+      diffMapKeys(x.cells, y.cells, e.addrs); diffMapKeys(x.notes, y.notes, e.notes); diffMapKeys(x.pages, y.pages, e.pages);
+      if (!e.cfg.size && !e.local.size && !e.addrs.size && !e.notes.size && !e.pages.size) continue;
+    }
+    d.sheets.set(id, e);
+  }
+  d.empty = !d.meta && !d.order && !d.snaps && d.sheets.size === 0;
+  d.onlyLocal = !d.meta && !d.order && !d.snaps && [...d.sheets.values()].every((e) => !e.added && !e.removed && !e.cfg.size && !e.addrs.size && !e.notes.size && !e.pages.size);
+  return d;
+}
+/* Copy everything a delta touched from `src` into `cur` (undo: src = state before; redo: state after) */
+function applyDelta(cur, src, d) {
+  const out = { ...cur };
+  if (d.meta) { out.title = src.title; out.names = src.names; }
+  if (d.snaps) out.snapshots = src.snapshots;
+  const srcMap = new Map(src.sheets.map((s) => [s.id, s])); const sheets = [...cur.sheets];
+  for (const [id, e] of d.sheets) {
+    const s = srcMap.get(id); const i = sheets.findIndex((x) => x.id === id);
+    if (!s) { if (i >= 0) sheets.splice(i, 1); continue; }
+    if (i < 0) { const at = src.sheets.findIndex((x) => x.id === id); sheets.splice(Math.min(Math.max(0, at), sheets.length), 0, s); continue; }
+    if (e.added || e.removed) { sheets[i] = s; continue; }
+    const c = { ...sheets[i] };
+    e.cfg.forEach((k) => { c[k] = s[k]; }); e.local.forEach((k) => { c[k] = s[k]; });
+    const copyKeys = (field, keys) => { if (!keys.size) return; const m = { ...(c[field] || {}) }; const from = s[field] || {}; keys.forEach((k) => { if (from[k] !== undefined) m[k] = from[k]; else delete m[k]; }); c[field] = m; };
+    copyKeys("cells", e.addrs); copyKeys("notes", e.notes); copyKeys("pages", e.pages);
+    sheets[i] = c;
+  }
+  if (d.order) { const pos = new Map(src.sheets.map((s, i) => [s.id, i])); sheets.sort((x, y) => (pos.get(x.id) ?? 1e9) - (pos.get(y.id) ?? 1e9)); }
+  out.sheets = sheets;
+  return out;
+}
+function deepMerge(a, b) {
+  const out = { ...(a || {}) };
+  for (const [k, v] of Object.entries(b)) out[k] = v && typeof v === "object" && !Array.isArray(v) && out[k] && typeof out[k] === "object" && !Array.isArray(out[k]) ? deepMerge(out[k], v) : v;
+  return out;
+}
+const stripNulls = (m) => { const o = {}; for (const [k, v] of Object.entries(m || {})) if (v !== null && v !== undefined) o[k] = v; return o; };
+
+/* ---------- sync engine ---------- */
+class Collab {
+  constructor(db, me, hooks) {
+    this.db = db; this.me = me || { id: null }; this.hooks = hooks;
+    this.c = { meta: null, sheets: new Map(), cells: new Map(), notes: new Map(), pages: new Map(), snaps: new Map(), logs: new Map() };
+    this.loaded = new Set(); this.unsubs = []; this.known = new Set();
+    this.queue = new Map(); this.inflight = new Set(); this.recent = new Map(); this.dirty = new Map(); this.timer = null;
+    this.snapCache = new Map(); this.myLog = []; this.myLogDoc = null; this.cellsMemo = new Map(); this.stopped = false;
+  }
+  start() {
+    const sub = (name, ref, apply) => {
+      const u = ref.onSnapshot((snap) => { apply(snap); this.loaded.add(name); if (!snap.metadata || !snap.metadata.fromCache) this.hooks.onFresh && this.hooks.onFresh(name); this.changed(); }, (e) => this.hooks.onError && this.hooks.onError(e, name));
+      this.unsubs.push(u);
+    };
+    const coll = (name, field) => sub(name, this.db.collection(name), (snap) => { const m = new Map(); for (const d of snap.docs) { m.set(d.id, d.data()); this.known.add(name + "/" + d.id); } for (const k of this.c[field].keys()) if (!m.has(k)) this.known.delete(name + "/" + k); this.c[field] = m; });
+    sub("hm", this.db.doc("hm/meta"), (snap) => { this.c.meta = snap.exists ? snap.data() : null; if (snap.exists) this.known.add("hm/meta"); });
+    coll("sheets", "sheets"); coll("cells", "cells"); coll("notes", "notes"); coll("pages", "pages"); coll("snaps", "snaps");
+    const since = dayKey(Date.now() - 14 * 86400000);
+    sub("logs", this.db.collection("logs").where("day", ">=", since), (snap) => { const m = new Map(); for (const d of snap.docs) m.set(d.id, d.data()); this.c.logs = m; });
+  }
+  stop() { this.stopped = true; this.unsubs.forEach((u) => { try { u(); } catch (e) { /* ignore */ } }); this.unsubs = []; }
+  ready() { return ["hm", "sheets", "cells", "notes", "pages", "snaps", "logs"].every((n) => this.loaded.has(n)); }
+  isEmpty() { return !this.c.meta; }
+  changed() { if (this.ready() && this.hooks.onRemote) { clearTimeout(this.rt); this.rt = setTimeout(() => this.hooks.onRemote(), 30); } }
+  busy(path) { if (this.queue.has(path) || this.inflight.has(path)) return true; const t = this.recent.get(path); return t !== undefined && Date.now() - t < 2500; }
+  pendingCount() { return this.queue.size + this.inflight.size; }
+
+  /* rebuild the workbook from the store, keeping local values that are still being written */
+  build(cur) {
+    const curMap = new Map(cur.sheets.map((s) => [s.id, s]));
+    const meta = this.busy("hm/meta") || !this.c.meta ? { title: cur.title, names: cur.names, order: cur.sheets.map((s) => s.id) } : this.c.meta;
+    const order = [...(meta.order || [])];
+    for (const s of cur.sheets) if (!order.includes(s.id) && this.busy("sheets/" + s.id)) order.push(s.id);
+    const sheets = [];
+    for (const sid of order) {
+      const cs = curMap.get(sid); const cfgPath = "sheets/" + sid;
+      let cfg;
+      if (this.busy(cfgPath)) { if (!cs) continue; cfg = cfgOf(cs); } else { cfg = this.c.sheets.get(sid); if (!cfg) { if (cs) { sheets.push(cs); continue; } continue; } }
+      // cells from chunk docs (memoised on the chunk snapshot objects)
+      const chunks = []; for (const [id, data] of this.c.cells) if (data && data.sid === sid) chunks.push(data);
+      const memo = this.cellsMemo.get(sid); let cells;
+      if (memo && memo.chunks.length === chunks.length && memo.chunks.every((c, i) => c === chunks[i])) cells = memo.cells;
+      else { cells = {}; for (const ch of chunks) for (const [a, v] of Object.entries(ch.cells || {})) { const c = decCell(v); if (c && !(c.v === "" && !c.s)) cells[a] = c; } this.cellsMemo.set(sid, { chunks, cells }); }
+      const dirty = this.dirty.get(sid);
+      if (dirty && dirty.size && cs) { cells = { ...cells }; const now = Date.now(); for (const [a, exp] of dirty) { if (exp < now) { dirty.delete(a); continue; } if (cs.cells[a]) cells[a] = cs.cells[a]; else delete cells[a]; } }
+      const mapDoc = (coll, field) => { const path = coll + "/" + sid; if (this.busy(path) && cs) return cs[field] || {}; const doc = this.c[coll].get(sid); return doc ? stripNulls(doc[field]) : cs && !this.c[coll].size && !this.loaded.has(coll) ? cs[field] || {} : {}; };
+      sheets.push({ ...cfg, id: sid, cells, notes: mapDoc("notes", "notes"), pages: mapDoc("pages", "pages"), activeView: cs ? cs.activeView : (LS.get("hmsheets.views", {}) || {})[sid] || "grid", filter: cs ? cs.filter || null : null,
+        colW: cfg.colW || {}, rowH: cfg.rowH || {}, rows: Math.max(cfg.rows || 0, 1000), cols: cfg.cols || 26, cf: cfg.cf || [], validation: cfg.validation || {}, sliders: cfg.sliders || {}, charts: cfg.charts || [], views: cfg.views || [], automations: cfg.automations || [] });
+    }
+    if (!sheets.length) return null;
+    // checkpoints: metadata from the store, cell contents loaded on demand
+    const curSnaps = new Map((cur.snapshots || []).map((s) => [s.id, s]));
+    const snaps = [];
+    for (const [id, m] of this.c.snaps) snaps.push({ id, name: m.name, ts: m.ts, by: m.by || null, names: m.names || {}, sheets: this.snapCache.get(id) || (curSnaps.get(id) && curSnaps.get(id).sheets) || null, meta: m.sheets || [] });
+    for (const s of cur.snapshots || []) if (!this.c.snaps.has(s.id) && this.busy("snaps/" + s.id)) snaps.push(s);
+    snaps.sort((a, b) => a.ts - b.ts);
+    // edit log: everyone's documents plus my entries not yet confirmed
+    const log = []; const seen = new Set();
+    for (const d of this.c.logs.values()) for (const e of d.entries || []) { const k = e.ts + "|" + e.sid + "|" + e.addr + "|" + e.a + "|" + (e.by || ""); if (!seen.has(k)) { seen.add(k); log.push(e); } }
+    for (const e of this.myLog) { const k = e.ts + "|" + e.sid + "|" + e.addr + "|" + e.a + "|" + (e.by || ""); if (!seen.has(k)) { seen.add(k); log.push(e); } }
+    log.sort((a, b) => a.ts - b.ts);
+    return { ...cur, title: meta.title || cur.title, names: meta.names || {}, sheets, snapshots: snaps.slice(-20), log: log.slice(-500) };
+  }
+
+  /* ---- writes ---- */
+  enqueue(path, op) {
+    const prev = this.queue.get(path);
+    if (prev && op.kind === "update") {
+      if (prev.kind === "set") op = { kind: "set", body: deepMerge(prev.body, op.body), field: op.field };
+      else if (prev.kind === "update") op = { kind: "update", body: deepMerge(prev.body, op.body), field: op.field, full: op.full };
+    }
+    if (op.kind === "set" && op.field) op = { ...op, body: { ...op.body, [op.field]: stripNulls(op.body[op.field]) } };
+    this.queue.set(path, op); this.kick();
+  }
+  kick(delay) { if (this.timer) return; this.timer = setTimeout(() => { this.timer = null; this.flush(); }, delay ?? 220); }
+  flush() {
+    if (this.stopped) return;
+    for (const [path, op] of [...this.queue]) {
+      if (this.inflight.size >= 6) break; if (this.inflight.has(path)) continue;
+      this.queue.delete(path); this.inflight.add(path);
+      let body = op.body; let kind = op.kind;
+      if (kind === "update" && !this.known.has(path)) { kind = "set"; body = op.full ? op.full() : body; if (op.field) body = { ...body, [op.field]: stripNulls(body[op.field]) }; }
+      const ref = this.db.doc(path);
+      const p = kind === "delete" ? ref.delete() : kind === "set" ? ref.set(body) : ref.update(body);
+      this.hooks.onSync && this.hooks.onSync(this.pendingCount());
+      p.then(() => { if (kind === "delete") this.known.delete(path); else this.known.add(path); this.done(path); })
+        .catch((e) => {
+          this.inflight.delete(path);
+          const code = e && e.code;
+          if (code === "resource_exhausted" || code === "unavailable") { if (!this.queue.has(path)) this.queue.set(path, op); this.kick(1500 + Math.random() * 1500); }
+          else if (code === "invalid_argument" && kind === "update" && op.full) { this.known.delete(path); if (!this.queue.has(path)) this.queue.set(path, op); this.kick(300); }
+          else { this.recent.set(path, Date.now()); this.hooks.onWriteError && this.hooks.onWriteError(e, path); }
+          this.hooks.onSync && this.hooks.onSync(this.pendingCount());
+        });
+    }
+    if (this.queue.size) this.kick(120);
+  }
+  done(path) {
+    this.inflight.delete(path); const now = Date.now(); this.recent.set(path, now);
+    for (const m of this.dirty.values()) for (const [a, exp] of m) if (exp === Infinity) m.set(a, now + 3000);
+    this.hooks.onSync && this.hooks.onSync(this.pendingCount());
+    setTimeout(() => this.changed(), 2600);
+    if (this.queue.size) this.kick(60);
+  }
+  markDirty(sid, addrs) { let m = this.dirty.get(sid); if (!m) { m = new Map(); this.dirty.set(sid, m); } for (const a of addrs) m.set(a, Infinity); }
+
+  writeSheetAll(s) {
+    this.enqueue("sheets/" + s.id, { kind: "set", body: cfgOf(s) });
+    const byChunk = new Map(); for (const [a, cell] of Object.entries(s.cells || {})) { const k = chunkOf(a); if (!byChunk.has(k)) byChunk.set(k, {}); byChunk.get(k)[a] = encCell(cell); }
+    for (const [path] of [...this.c.cells].map(([id]) => ["cells/" + id])) { const id = path.slice(6); const data = this.c.cells.get(id); if (data && data.sid === s.id && !byChunk.has(data.k)) this.enqueue(path, { kind: "delete" }); }
+    for (const [k, cells] of byChunk) this.enqueue(`cells/${s.id}~${k}`, { kind: "set", body: { sid: s.id, k, cells } });
+    this.enqueue("notes/" + s.id, { kind: "set", body: { notes: s.notes || {} }, field: "notes" });
+    this.enqueue("pages/" + s.id, { kind: "set", body: { pages: s.pages || {} }, field: "pages" });
+    this.markDirty(s.id, Object.keys(s.cells || {}));
+  }
+  push(prev, next, d) {
+    if (d.meta || d.order) this.enqueue("hm/meta", { kind: "set", body: { title: next.title, names: next.names || {}, order: next.sheets.map((s) => s.id), ts: Date.now(), by: this.me.id || null } });
+    const nm = new Map(next.sheets.map((s) => [s.id, s]));
+    for (const [sid, e] of d.sheets) {
+      const y = nm.get(sid);
+      if (e.local.size && y) { const v = LS.get("hmsheets.views", {}) || {}; v[sid] = y.activeView || "grid"; LS.set("hmsheets.views", v); }
+      if (e.removed) {
+        this.enqueue("sheets/" + sid, { kind: "delete" }); this.enqueue("notes/" + sid, { kind: "delete" }); this.enqueue("pages/" + sid, { kind: "delete" });
+        for (const [id, data] of this.c.cells) if (data && data.sid === sid) this.enqueue("cells/" + id, { kind: "delete" });
+        continue;
+      }
+      if (e.added) { this.writeSheetAll(y); continue; }
+      if (e.cfg.size) this.enqueue("sheets/" + sid, { kind: "set", body: cfgOf(y) });
+      if (e.addrs.size) {
+        const groups = new Map(); for (const a of e.addrs) { const k = chunkOf(a); if (!groups.has(k)) groups.set(k, []); groups.get(k).push(a); }
+        for (const [k, addrs] of groups) {
+          const path = `cells/${sid}~${k}`;
+          const fullChunk = () => { const cells = {}; const r0 = k * CHUNK, r1 = r0 + CHUNK - 1; const ys = nm.get(sid); for (const [a, cell] of Object.entries(ys ? ys.cells : {})) { const p = parseA1(a); if (p && p.r >= r0 && p.r <= r1) cells[a] = encCell(cell); } return { sid, k, cells }; };
+          if (addrs.length > 250) { const body = fullChunk(); this.enqueue(path, { kind: "set", body }); this.markDirty(sid, [...addrs, ...Object.keys(body.cells)]); }
+          else { const cells = {}; for (const a of addrs) cells[a] = encCell(y.cells[a]); this.enqueue(path, { kind: "update", body: { sid, k, cells }, field: "cells", full: fullChunk }); this.markDirty(sid, addrs); }
+        }
+      }
+      const mapField = (coll, field, keys) => { if (!keys.size) return; const m = {}; for (const k of keys) m[k] = (y[field] || {})[k] ?? null; this.enqueue(coll + "/" + sid, { kind: "update", body: { [field]: m }, field, full: () => ({ [field]: { ...(y[field] || {}) } }) }); };
+      mapField("notes", "notes", e.notes); mapField("pages", "pages", e.pages);
+    }
+    if (d.snaps) {
+      const before = new Map((prev.snapshots || []).map((s) => [s.id, s])); const after = new Map((next.snapshots || []).map((s) => [s.id, s]));
+      for (const [id, s] of after) if (!before.has(id) && s.sheets && !this.c.snaps.has(id)) this.writeSnapshot(s);
+      for (const [id] of before) if (!after.has(id)) { this.enqueue("snaps/" + id, { kind: "delete" }); this.deleteSnapCells(id); }
+    }
+  }
+  writeSnapshot(s) {
+    this.snapCache.set(s.id, s.sheets);
+    this.enqueue("snaps/" + s.id, { kind: "set", body: { name: s.name, ts: s.ts, by: this.me.id || null, names: s.names || {}, sheets: s.sheets.map((x) => ({ id: x.id, ...cfgOf(x), notes: x.notes || {} })) } });
+    for (const sh of s.sheets) { const byChunk = new Map(); for (const [a, cell] of Object.entries(sh.cells || {})) { const k = chunkOf(a); if (!byChunk.has(k)) byChunk.set(k, {}); byChunk.get(k)[a] = encCell(cell); } for (const [k, cells] of byChunk) this.enqueue(`snapcells/${s.id}~${sh.id}~${k}`, { kind: "set", body: { snap: s.id, sid: sh.id, k, cells } }); }
+  }
+  async deleteSnapCells(id) { try { const q = await this.db.collection("snapcells").where("snap", "==", id).get(); for (const d of q.docs) this.enqueue("snapcells/" + d.id, { kind: "delete" }); } catch (e) { /* leave orphans; they do not affect the workbook */ } }
+  async loadSnapshot(id) {
+    if (this.snapCache.has(id)) return this.snapCache.get(id);
+    const m = this.c.snaps.get(id); if (!m) return null;
+    const q = await this.db.collection("snapcells").where("snap", "==", id).get();
+    const sheets = (m.sheets || []).map((x) => { const cells = {}; for (const d of q.docs) { const data = d.data(); if (data.sid !== x.id) continue; for (const [a, v] of Object.entries(data.cells || {})) { const c = decCell(v); if (c) cells[a] = c; } } return { ...x, cells, pages: {}, views: x.views || [], automations: x.automations || [] }; });
+    this.snapCache.set(id, sheets); this.changed(); return sheets;
+  }
+  appendLog(entries) {
+    if (!this.me.id || !entries.length) return;
+    const stamped = entries.map((e) => ({ ...e, by: this.me.id }));
+    this.myLog.push(...stamped); if (this.myLog.length > 300) this.myLog = this.myLog.slice(-300);
+    const day = dayKey(Date.now()); const id = this.me.id + "~" + day;
+    const existing = this.c.logs.get(id); const base = this.myLogDoc && this.myLogDoc.day === day ? this.myLogDoc.entries : existing ? [...(existing.entries || [])] : [];
+    const all = [...base, ...stamped].slice(-400); this.myLogDoc = { day, entries: all };
+    this.enqueue("logs/" + id, { kind: "set", body: { by: this.me.id, day, entries: all } });
+  }
+  uploadAll(wb) {
+    this.enqueue("hm/meta", { kind: "set", body: { title: wb.title, names: wb.names || {}, order: wb.sheets.map((s) => s.id), ts: Date.now(), by: this.me.id || null } });
+    for (const s of wb.sheets) this.writeSheetAll(s);
+  }
+}
+/* =====================================================================
  * Section 7: the App — state, history, interactions, layout
  * ===================================================================== */
 const STORE_KEY = "hmsheets.workbook.v2";
@@ -3432,7 +3714,7 @@ function App() {
   useEffect(() => {
     const t = setTimeout(() => {
       let json; try { json = JSON.stringify({ ...wb, activeSheet: activeId }); } catch (e) { setSaveState("unsaved"); return; }
-      if (json.length > 4500000) { setSaveState("toolarge"); if (!warnedBig.current) { warnedBig.current = true; toast("This workbook is too large for browser auto-save. Use File → Export (.xlsx or .json) to keep your work.", "warn"); } return; }
+      if (json.length > 4500000) { setSaveState(teamRef.current.mode === "live" ? "saved" : "toolarge"); if (!warnedBig.current && teamRef.current.mode !== "live") { warnedBig.current = true; toast("This workbook is too large for browser auto-save. Use File → Export (.xlsx or .json) to keep your work.", "warn"); } return; }
       try { window.localStorage.setItem(STORE_KEY, json); setSaveState("saved"); } catch (e) { setSaveState("unsaved"); }
     }, 700); setSaveState("saving"); return () => clearTimeout(t);
   }, [wb, activeId]);
@@ -3445,17 +3727,26 @@ function App() {
   const toast = useCallback((msg, tone) => { const id = uid(); setToasts((t) => [...t.slice(-3), { id, msg, tone }]); setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), 3400); }, []);
 
   /* ----- history & commits ----- */
+  // History holds deltas: undo restores only what that change touched, so teammates' edits survive.
+  const collabRef = useRef(null); const roWarned = useRef(0);
+  const [team, setTeam] = useState({ mode: "connecting", me: null, canWrite: true, pending: 0, peers: [], names: {} });
+  const teamRef = useRef(team); teamRef.current = team;
+  const syncOut = (prev, next, d) => { const c = collabRef.current; if (c && (teamRef.current.mode === "live") && !d.empty) c.push(prev, next, d); };
   const commit = useCallback((fn, opts) => {
+    if (teamRef.current.mode === "live" && !teamRef.current.canWrite) { if (Date.now() - roWarned.current > 4000) { roWarned.current = Date.now(); toast("View only. Ask the owner for Contributor access to edit.", "warn"); } return false; }
     const prev = wbRef.current; const next = fn(prev); if (!next || next === prev) return false;
-    if (!(opts && opts.noHistory)) { const h = hist.current; h.past.push(prev); const big = next.sheets.reduce((a, x) => a + Object.keys(x.cells).length, 0) > 60000; const cap = big ? 15 : 50; while (h.past.length > cap) h.past.shift(); h.future = []; }
-    wbRef.current = next; setWb(next); return true;
-  }, []);
-  const pushHistory = () => { const h = hist.current; h.past.push(wbRef.current); if (h.past.length > 50) h.past.shift(); h.future = []; setTick((t) => t + 1); };
-  const undo = () => { const h = hist.current; if (!h.past.length) return toast("Nothing to undo."); const prev = h.past.pop(); h.future.push(wbRef.current); wbRef.current = prev; setWb(prev); setEdit(null); };
-  const redo = () => { const h = hist.current; if (!h.future.length) return toast("Nothing to redo."); const next = h.future.pop(); h.past.push(wbRef.current); wbRef.current = next; setWb(next); setEdit(null); };
+    const d = diffWb(prev, next);
+    if (!(opts && opts.noHistory) && !d.empty && !d.onlyLocal) { const h = hist.current; h.past.push({ before: prev, after: next, d }); const big = next.sheets.reduce((a, x) => a + Object.keys(x.cells).length, 0) > 60000; const cap = big ? 15 : 50; while (h.past.length > cap) h.past.shift(); h.future = []; }
+    wbRef.current = next; setWb(next); syncOut(prev, next, d); return true;
+  }, []); // eslint-disable-line
+  const pushHistory = () => { const h = hist.current; h.past.push({ before: wbRef.current, after: null, d: null }); if (h.past.length > 50) h.past.shift(); h.future = []; setTick((t) => t + 1); };
+  const settle = (en) => { if (!en.d) { en.after = wbRef.current; en.d = diffWb(en.before, en.after); } return en; };
+  const replaceWb = (next) => { const prev = wbRef.current; const d = diffWb(prev, next); wbRef.current = next; setWb(next); syncOut(prev, next, d); };
+  const undo = () => { if (teamRef.current.mode === "live" && !teamRef.current.canWrite) return; const h = hist.current; if (!h.past.length) return toast("Nothing to undo."); const en = settle(h.past.pop()); h.future.push(en); replaceWb(applyDelta(wbRef.current, en.before, en.d)); setEdit(null); };
+  const redo = () => { if (teamRef.current.mode === "live" && !teamRef.current.canWrite) return; const h = hist.current; if (!h.future.length) return toast("Nothing to redo."); const en = h.future.pop(); h.past.push(en); replaceWb(applyDelta(wbRef.current, en.after, en.d)); setEdit(null); };
   const updSheet = (fn, opts, sid) => commit((w) => mapSheet(w, sid || sheet.id, fn), opts);
   const changeLog = (sh, patch) => { const out = []; const ts = Date.now(); for (const [a, val] of Object.entries(patch)) { const before = sh.cells[a] ? sh.cells[a].v ?? "" : ""; const after = val === null ? "" : val.v !== undefined ? val.v : before; if (String(before) !== String(after)) out.push({ ts, sid: sh.id, addr: a, b: String(before).slice(0, 200), a: String(after).slice(0, 200) }); } return out; };
-  const withLog = (w, entries) => (entries.length ? { ...w, log: [...(w.log || []), ...entries].slice(-500) } : w);
+  const withLog = (w, entries) => { if (!entries.length) return w; const by = teamRef.current.me && teamRef.current.me.id; const stamped = by ? entries.map((e) => ({ ...e, by })) : entries; if (collabRef.current && teamRef.current.mode === "live") collabRef.current.appendLog(stamped); return { ...w, log: [...(w.log || []), ...stamped].slice(-500) }; };
   const logEvent = (label, sid) => commit((w) => withLog(w, [{ ts: Date.now(), sid: sid || sheet.id, addr: "", b: "", a: label, ev: 1 }]), { noHistory: true });
   const applyAuto = (sh, patch) => {
     if (!(sh.automations || []).length) return { patch, notes: null };
@@ -3583,7 +3874,9 @@ function App() {
   const duplicateSheet = (id) => { const sh = wbRef.current.sheets.find((s) => s.id === id); if (!sh) return; const copy = JSON.parse(JSON.stringify(sh)); copy.id = "s_" + uid(); const names = new Set(wbRef.current.sheets.map((s) => s.name.toLowerCase())); let n = sh.name + " (copy)"; let k = 2; while (names.has(n.toLowerCase())) n = sh.name + " (copy " + k++ + ")"; copy.name = n; copy.charts = (copy.charts || []).map((c) => ({ ...c, id: uid() })); commit((w) => { const i = w.sheets.findIndex((s) => s.id === id); const sheets = [...w.sheets]; sheets.splice(i + 1, 0, copy); return { ...w, sheets }; }); setActiveId(copy.id); };
   const deleteSheet = (id) => { if (wbRef.current.sheets.length < 2) return toast("A workbook needs at least one sheet.", "warn"); commit((w) => { const names = {}; for (const [n, d] of Object.entries(w.names)) if (d.sheet !== id) names[n] = d; return { ...w, sheets: w.sheets.filter((s) => s.id !== id), names }; }); };
   const saveSnapshot = (name) => { commit((w) => ({ ...w, snapshots: [...w.snapshots, { id: uid(), name, ts: Date.now(), sheets: JSON.parse(JSON.stringify(w.sheets)), names: { ...w.names } }].slice(-20) })); toast(`Checkpoint "${name}" saved.`); };
-  const restoreSnapshot = (id) => { const sn = wbRef.current.snapshots.find((s) => s.id === id); if (!sn) return; commit((w) => withLog({ ...w, sheets: JSON.parse(JSON.stringify(sn.sheets)), names: { ...sn.names } }, [{ ts: Date.now(), sid: sheet.id, addr: "", b: "", a: `Restored checkpoint "${sn.name}"`, ev: 1 }])); setDiffId(null); toast(`Restored "${sn.name}". Press Ctrl+Z to undo.`); };
+  const ensureSnap = async (id) => { const sn = wbRef.current.snapshots.find((s) => s.id === id); if (!sn) return null; if (sn.sheets) return sn; const c = collabRef.current; if (!c) return null; toast("Loading checkpoint…"); try { const sheets = await c.loadSnapshot(id); applyRemote(); return { ...sn, sheets }; } catch (e) { toast("Could not load that checkpoint.", "warn"); return null; } };
+  const openDiff = async (id) => { if (!id) return setDiffId(null); const sn = await ensureSnap(id); if (sn) setDiffId(id); };
+  const restoreSnapshot = async (id) => { const sn0 = await ensureSnap(id); if (!sn0) return; const sn = { ...sn0, sheets: sn0.sheets.map((x) => ({ ...x, notes: x.notes || {}, pages: (wbRef.current.sheets.find((y) => y.id === x.id) || {}).pages || {}, activeView: "grid", filter: null })) }; commit((w) => withLog({ ...w, sheets: JSON.parse(JSON.stringify(sn.sheets)), names: { ...sn.names } }, [{ ts: Date.now(), sid: sheet.id, addr: "", b: "", a: `Restored checkpoint "${sn.name}"`, ev: 1 }])); setDiffId(null); toast(`Restored "${sn.name}". Press Ctrl+Z to undo.`); };
   const fixIssue = (it) => {
     const sh = wbRef.current.sheets.find((s) => s.id === it.sid); const p = parseA1(it.addr);
     for (const d of [-1, 1, -2, 2]) { const src = sh.cells[A(p.r + d, p.c)]; if (src && isFormula(src.v)) { const f = shiftFormula(src.v, -d, 0); setCells({ [it.addr]: { v: f } }, null, it.sid); toast(`${it.addr} now uses ${f}`); setAuditTick((t) => t + 1); return; } }
@@ -3698,6 +3991,64 @@ function App() {
       srRef.current = rec; rec.start(); setVoice((v) => ({ ...v, listening: true }));
     } catch (e) { toast("Voice input is not available here.", "warn"); }
   };
+  /* ----- team workspace: shared store, identity, presence ----- */
+  const roomRef = useRef(null); const userRef = useRef(null);
+  const applyRemote = () => {
+    const c = collabRef.current; if (!c || teamRef.current.mode !== "live") return;
+    const built = c.build(wbRef.current); if (!built) return;
+    wbRef.current = built; setWb(built);
+  };
+  useEffect(() => {
+    let alive = true; let loadTimer = null;
+    (async () => {
+      const [db, user, room] = await Promise.all([getCap("db"), getCap("user"), getCap("room")]);
+      if (!alive) return;
+      userRef.current = user; roomRef.current = room;
+      if (!db) { setTeam((t) => ({ ...t, mode: "local" })); return; }
+      const me = user ? await user.me() : { id: null, name: "", color: "#c39a3e" };
+      let canWrite = user ? await user.can("data.write") : null; if (canWrite === null) canWrite = true;
+      if (!alive) return;
+      const col = new Collab(db, me, {
+        onRemote: () => {
+          if (!alive) return;
+          if (teamRef.current.mode === "connecting") {
+            clearTimeout(loadTimer);
+            if (col.isEmpty()) { setTeam((t) => ({ ...t, mode: "empty", me, canWrite })); return; }
+            LS.set("hmsheets.local-backup", { ...wbRef.current, snapshots: [] });
+            const built = col.build({ ...wbRef.current, snapshots: [] }); teamRef.current = { ...teamRef.current, mode: "live", me, canWrite }; setTeam((t) => ({ ...t, mode: "live", me, canWrite }));
+            if (built) { hist.current = { past: [], future: [] }; wbRef.current = built; setWb(built); if (!built.sheets.find((x) => x.id === activeId)) setActiveId(built.sheets[0].id); }
+            return;
+          }
+          if (teamRef.current.mode === "empty" && !col.isEmpty()) { teamRef.current = { ...teamRef.current, mode: "live" }; setTeam((t) => ({ ...t, mode: "live" })); const built = col.build({ ...wbRef.current, snapshots: [] }); if (built) { hist.current = { past: [], future: [] }; wbRef.current = built; setWb(built); setActiveId(built.sheets[0].id); } return; }
+          applyRemote();
+        },
+        onSync: (n) => setTeam((t) => (t.pending === n ? t : { ...t, pending: n })),
+        onWriteError: (e, path) => toast(e && e.code === "quota_exceeded" ? "The team workspace is full. Delete old checkpoints or sheets, then try again." : path.startsWith("cells/") ? "Some rows could not be saved to the team workspace (a block of 100 rows is over the size limit, or you no longer have edit access)." : "A change could not be saved to the team workspace: " + ((e && e.message) || "unknown error"), "warn"),
+        onError: (e) => { if (e && (e.code === "revoked" || e.code === "not_granted")) setTeam((t) => ({ ...t, mode: "local" })); },
+      });
+      collabRef.current = col; col.start();
+      loadTimer = setTimeout(() => { if (alive && teamRef.current.mode === "connecting") { setTeam((t) => ({ ...t, mode: "slow" })); } }, 10000);
+      if (room) {
+        const t0 = Date.now();
+        room.presence({ who: { c: me.color || "#c39a3e", t: t0 }, uid: me.id || null }).catch(() => {});
+        room.onPeers(({ peers }) => { if (alive) setTeam((t) => ({ ...t, peers: peers.filter((p) => !p.sameTab && p.kind === "viewer") })); });
+      }
+    })();
+    return () => { alive = false; clearTimeout(loadTimer); if (collabRef.current) collabRef.current.stop(); };
+  }, []); // eslint-disable-line
+  // publish my selection to teammates
+  useEffect(() => { const room = roomRef.current; if (!room) return; const t = setTimeout(() => room.presence({ sid: sheet.id, a: activeAddr, e: edit ? 1 : 0 }).catch(() => {}), 120); return () => clearTimeout(t); }, [sheet.id, activeAddr, !!edit]); // eslint-disable-line
+  // resolve names for peers and log authors
+  useEffect(() => {
+    const user = userRef.current; if (!user) return;
+    const ids = new Set(); for (const p of team.peers) { const id = p.by || (p.presence && p.presence.uid); if (id) ids.add(id); } for (const e of (wb.log || []).slice(-200)) if (e.by) ids.add(e.by); for (const sn of wb.snapshots || []) if (sn.by) ids.add(sn.by);
+    const missing = [...ids].filter((id) => !(id in team.names)); if (!missing.length) return;
+    user.profiles(missing).then((ps) => setTeam((t) => { const names = { ...t.names }; for (const id of missing) { const p = ps[id]; names[id] = p ? { name: p.name || "", color: p.color, avatar: p.avatarUrl, isMe: p.isMe } : { name: "" }; } return { ...t, names }; })).catch(() => {});
+  }, [team.peers, wb.log, wb.snapshots]); // eslint-disable-line
+  const shareWorkbook = () => { const c = collabRef.current; if (!c) return; c.uploadAll(wbRef.current); teamRef.current = { ...teamRef.current, mode: "live" }; setTeam((t) => ({ ...t, mode: "live" })); hist.current = { past: [], future: [] }; toast("Sharing this workbook with your team. Everyone who opens this page now sees the same data."); };
+  const whoName = (id) => { if (!id) return "Someone"; const n = team.names[id]; if (n && n.isMe) return "You"; return (n && n.name) || "Someone"; };
+  const peerMap = useMemo(() => { const m = new Map(); for (const p of team.peers) { const pr = p.presence || {}; if (pr.sid !== sheet.id || !pr.a) continue; const id = p.by || pr.uid; const nm = whoName(id); m.set(pr.a, { color: (pr.who && pr.who.c) || "#7c3aed", label: nm === "Someone" ? "?" : nm.split(/\s+/).map((x) => x[0]).join("").slice(0, 2).toUpperCase(), name: nm, editing: !!pr.e }); } return m; }, [team.peers, team.names, sheet.id]); // eslint-disable-line
+
   useEffect(() => {
     let alive = true;
     getCap("dictation").then((d) => {
@@ -3765,8 +4116,8 @@ function App() {
       case "export:xlsx": return exportAs("xlsx"); case "export:csv": return exportAs("csv"); case "export:json": return exportAs("json");
       case "import": return fileRef.current && fileRef.current.click();
       case "sheet:add": return addSheet();
-      case "wb:new": return setModal({ type: "confirm", title: "Start a blank workbook?", body: "The current workbook is replaced. You can bring it back with Undo (Ctrl+Z) during this session, or export it first.", confirm: "New blank workbook", run: () => { const n = makeBlankWorkbook(); commit(() => n); setActiveId(n.sheets[0].id); setSel({ ar: 0, ac: 0, fr: 0, fc: 0 }); setDiffId(null); } });
-      case "wb:sample": return setModal({ type: "confirm", title: "Reload the sample workbook?", body: "This replaces the current workbook with the Hospitality Minds portfolio sample. Undo (Ctrl+Z) brings yours back.", confirm: "Reload sample", run: () => { const n = makeStarterWorkbook(); commit(() => n); setActiveId(n.sheets[0].id); setDiffId(null); } });
+      case "wb:new": return setModal({ type: "confirm", title: "Start a blank workbook?", body: team.mode === "live" ? "This replaces the shared workbook for everyone on the team. Undo (Ctrl+Z) brings it back during this session. Consider saving a checkpoint first." : "The current workbook is replaced. You can bring it back with Undo (Ctrl+Z) during this session, or export it first.", confirm: "New blank workbook", run: () => { const n = makeBlankWorkbook(); commit(() => n); setActiveId(n.sheets[0].id); setSel({ ar: 0, ac: 0, fr: 0, fc: 0 }); setDiffId(null); } });
+      case "wb:sample": return setModal({ type: "confirm", title: "Reload the sample workbook?", body: team.mode === "live" ? "This replaces the shared workbook for everyone on the team with the sample. Undo (Ctrl+Z) brings it back during this session." : "This replaces the current workbook with the Hospitality Minds portfolio sample. Undo (Ctrl+Z) brings yours back.", confirm: "Reload sample", run: () => { const n = makeStarterWorkbook(); commit(() => n); setActiveId(n.sheets[0].id); setDiffId(null); } });
       case "dark": return setDark((d) => !d);
       case "slider": return sliderFor(sel.ar, sel.ac); case "whatif": return setDrawer("whatif");
       case "goalseek": return setModal({ type: "goalseek", defaults: goalDefaults() });
@@ -4029,10 +4380,17 @@ function App() {
             <IconBtn icon={Table2} label="Pivot" active={drawerOpen("pivot")} onClick={() => toggleDrawer("pivot")}><span className="hidden xl:inline">Pivot</span></IconBtn>
             <IconBtn icon={BarChart3} label="Charts" active={drawerOpen("charts")} onClick={() => toggleDrawer("charts")}><span className="hidden xl:inline">Charts</span></IconBtn>
             <IconBtn icon={MessageCircle} label="WhatsApp Summary" onClick={openWhatsApp}><span className="hidden xl:inline">WhatsApp</span></IconBtn>
+            <TeamBadge team={team} whoName={whoName} />
             <IconBtn icon={dark ? Sun : Moon} label={dark ? "Light mode" : "Dark mode"} onClick={() => setDark((d) => !d)} />
           </div>
         </header>
 
+        {team.mode === "empty" ? (
+          <div className="hm-gutter flex flex-wrap items-center gap-3 border-b border-amber-200 bg-amber-50 py-2 text-[13px] text-amber-900 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-200">
+            <Users size={16} /><span className="min-w-0 flex-1">{team.canWrite ? "The team workspace for this page is empty. Share this workbook so everyone who opens the page sees and edits the same data, live." : "The team workspace is empty. The owner or an editor needs to share a workbook first. You're working on this device only."}</span>
+            {team.canWrite ? <Btn primary onClick={shareWorkbook}><Users size={14} /> Share this workbook with the team</Btn> : null}
+          </div>) : null}
+        {team.mode === "slow" ? <div className="hm-gutter border-b border-slate-200 bg-slate-50 py-1.5 text-[12.5px] text-slate-600 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-300">Can't reach the team workspace yet. You're seeing this device's copy; it updates when the connection comes back.</div> : null}
         {/* formatting & power strip */}
         <div className="hm-gutter flex items-center gap-0.5 overflow-x-auto border-b border-slate-200 bg-white py-1 dark:border-slate-800 dark:bg-slate-950 hm-scroll" role="toolbar" aria-label="Formatting">
           <IconBtn icon={Bold} label="Bold" kbd="Ctrl+B" active={!!activeStyle.b} onClick={() => toggleStyle("b")} />
@@ -4098,7 +4456,7 @@ function App() {
               {activeView.type === "calendar" ? <CalendarView sheet={sheet} values={comp.values} tbl={tbl} view={activeView} onOpen={setRowPage} onMoveDate={(r, c, d) => { const t = ymd(d); writeRaw(sheet.id, r, c, t.y + "-" + String(t.m + 1).padStart(2, "0") + "-" + String(t.d).padStart(2, "0")); }} onNew={(preset) => setModal({ type: "form", preset })} /> : null}
               {activeView.type === "timeline" ? <TimelineView sheet={sheet} values={comp.values} tbl={tbl} view={activeView} onOpen={setRowPage} /> : null}
               {activeView.type === "gallery" ? <GalleryView sheet={sheet} values={comp.values} tbl={tbl} view={activeView} onOpen={setRowPage} onNew={(preset) => setModal({ type: "form", preset })} /> : null}
-            </div>) : activeView ? <div className="flex min-h-0 flex-1 items-center justify-center text-[13px] text-slate-500">This sheet has no table yet. Switch to Grid and add a header row.</div> : <Grid sheet={sheet} comp={comp} sel={sel} editing={edit && edit.sid === sheet.id ? edit : null} editor={editorEl} hlMap={hlMap} xrMap={xrInfo ? xrInfo.map : null} cfMap={cfMap} diffMap={diffMap} hidden={hidden} api={api} gridRef={gridRef} scrollRef={scrollRef} onKeyDown={gridKey} fillPreview={fillPreview} dark={dark} onAddRows={() => { updSheet((s) => ({ ...s, rows: Math.min(100000, s.rows + 1000) }), { noHistory: true }); toast("Added 1,000 rows."); }} />}
+            </div>) : activeView ? <div className="flex min-h-0 flex-1 items-center justify-center text-[13px] text-slate-500">This sheet has no table yet. Switch to Grid and add a header row.</div> : <Grid peerMap={peerMap} sheet={sheet} comp={comp} sel={sel} editing={edit && edit.sid === sheet.id ? edit : null} editor={editorEl} hlMap={hlMap} xrMap={xrInfo ? xrInfo.map : null} cfMap={cfMap} diffMap={diffMap} hidden={hidden} api={api} gridRef={gridRef} scrollRef={scrollRef} onKeyDown={gridKey} fillPreview={fillPreview} dark={dark} onAddRows={() => { updSheet((s) => ({ ...s, rows: Math.min(100000, s.rows + 1000) }), { noHistory: true }); toast("Added 1,000 rows."); }} />}
             {chartDock === "bottom" && (sheet.charts || []).length ? (
               <div className="flex max-h-[300px] shrink-0 gap-3 overflow-x-auto border-t border-slate-200 bg-slate-50 p-3 dark:border-slate-800 dark:bg-slate-950 hm-scroll">
                 {sheet.charts.map((ch) => <div key={ch.id} className="w-[380px] shrink-0"><ChartCard sheet={sheet} comp={comp} chart={ch} dark={dark} height={190} onUpdate={(p) => updSheet((s) => ({ ...s, charts: s.charts.map((c) => (c.id === ch.id ? { ...c, ...p } : c)) }))} onDelete={() => updSheet((s) => ({ ...s, charts: s.charts.filter((c) => c.id !== ch.id) }))} /></div>)}
@@ -4113,7 +4471,7 @@ function App() {
                 {drawer === "charts" ? <ChartsPanel sheet={sheet} comp={comp} dark={dark} selRange={rangeA1(rng)} onAdd={addChart} dock={chartDock} setDock={setChartDock} onUpdate={(id, p) => updSheet((s) => ({ ...s, charts: s.charts.map((c) => (c.id === id ? { ...c, ...p } : c)) }), { noHistory: !!p.title })} onDelete={(id) => updSheet((s) => ({ ...s, charts: s.charts.filter((c) => c.id !== id) }))} /> : null}
                 {drawer === "whatif" ? <WhatIfPanel wb={wb} engine={engine} graph={graph} activeIsNumeric={!!isNumericLiteral} onConvertActive={() => sliderFor(sel.ar, sel.ac)} onJump={jump} onSlideStart={() => pushHistory()} onSlide={(sid, addr, v) => commit((w) => mapSheet(w, sid, (s) => patchCells(s, { [addr]: { v: String(v) } })), { noHistory: true })} onRemove={(sid, addr) => commit((w) => mapSheet(w, sid, (s) => { const sl = { ...s.sliders }; delete sl[addr]; return { ...s, sliders: sl }; }))} /> : null}
                 {drawer === "audit" ? <AuditPanel issues={auditIssues} ranAt={"at " + auditAt} onJump={jump} onFix={fixIssue} onRescan={() => setAuditTick((t) => t + 1)} /> : null}
-                {drawer === "snapshots" ? <SnapshotsPanel wb={wb} diffId={diffId} setDiffId={setDiffId} onSave={saveSnapshot} onRestore={restoreSnapshot} onDelete={(id) => { commit((w) => ({ ...w, snapshots: w.snapshots.filter((s) => s.id !== id) })); if (diffId === id) setDiffId(null); }} activeSheetId={sheet.id} onJump={jump} /> : null}
+                {drawer === "snapshots" ? <SnapshotsPanel wb={wb} diffId={diffId} setDiffId={openDiff} whoName={whoName} onSave={saveSnapshot} onRestore={restoreSnapshot} onDelete={(id) => { commit((w) => ({ ...w, snapshots: w.snapshots.filter((s) => s.id !== id) })); if (diffId === id) setDiffId(null); }} activeSheetId={sheet.id} onJump={jump} /> : null}
               </Drawer>
             </div>) : null}
           {dragOver ? <div className="pointer-events-none absolute inset-3 z-50 flex items-center justify-center rounded-xl border-2 border-dashed border-amber-500 bg-amber-50/80 text-[15px] font-semibold text-amber-900 dark:bg-slate-900/80 dark:text-amber-200">Drop CSV, TSV, JSON or XLSX to import</div> : null}
@@ -4149,8 +4507,8 @@ function App() {
       {modal && modal.type === "cf" ? <CFModal sheet={sheet} range={rangeA1(rng)} onClose={() => setModal(null)} onAdd={(rule) => { updSheet((s) => ({ ...s, cf: [...(s.cf || []), rule] })); toast("Rule added to " + rule.range + "."); }} onDelete={(id) => updSheet((s) => ({ ...s, cf: s.cf.filter((r) => r.id !== id) }))} /> : null}
       {modal && modal.type === "find" ? <FindModal wb={wb} sid={sheet.id} onClose={() => setModal(null)} onJump={jump} onReplace={(f, r, mc, all) => { let n = 0; const re = new RegExp(f.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), mc ? "g" : "gi"); commit((w) => ({ ...w, sheets: w.sheets.map((s) => { if (!all && s.id !== sheet.id) return s; const cells = {}; for (const [a, cell] of Object.entries(s.cells)) { const t = String(cell.v ?? ""); if (re.test(t)) { re.lastIndex = 0; n++; cells[a] = { ...cell, v: t.replace(re, r) }; } else cells[a] = cell; re.lastIndex = 0; } return { ...s, cells }; }) })); toast(`Replaced in ${n} cell${n === 1 ? "" : "s"}.`); }} /> : null}
       {modal && modal.type === "validation" ? <ValidationModal range={rangeA1(rng)} current={sheet.validation[activeAddr]} onClose={() => setModal(null)} onClear={() => { updSheet((s) => { const v = { ...s.validation }; forSel((r, c, a) => { delete v[a]; }); return { ...s, validation: v }; }); setModal(null); }} onSave={(list) => { updSheet((s) => { const v = { ...s.validation }; forSel((r, c, a) => { v[a] = list; }); return { ...s, validation: v }; }); toast("Dropdown added to " + rangeA1(rng) + "."); }} /> : null}
-      {modal && modal.type === "note" ? <NoteModal addr={activeAddr} current={(sheet.notes || {})[activeAddr]} onClose={() => setModal(null)} onSave={(t) => { const a = activeAddr; updSheet((s) => { const n = { ...(s.notes || {}) }; if (t.trim()) n[a] = { t: t.trim(), ts: Date.now() }; else delete n[a]; return { ...s, notes: n }; }); toast(t.trim() ? "Note saved on " + a + "." : "Note removed."); }} /> : null}
-      {modal && modal.type === "cellhist" ? <CellHistoryModal addr={activeAddr} entries={(wb.log || []).filter((x) => x.sid === sheet.id && x.addr === activeAddr)} onClose={() => setModal(null)} onRestore={(v) => { writeRaw(sheet.id, sel.ar, sel.ac, v); setModal(null); toast("Restored the earlier value of " + activeAddr + "."); }} /> : null}
+      {modal && modal.type === "note" ? <NoteModal whoName={whoName} addr={activeAddr} current={(sheet.notes || {})[activeAddr]} onClose={() => setModal(null)} onSave={(t) => { const a = activeAddr; updSheet((s) => { const n = { ...(s.notes || {}) }; if (t.trim()) n[a] = { t: t.trim(), ts: Date.now(), by: (team.me && team.me.id) || null }; else delete n[a]; return { ...s, notes: n }; }); toast(t.trim() ? "Note saved on " + a + "." : "Note removed."); }} /> : null}
+      {modal && modal.type === "cellhist" ? <CellHistoryModal whoName={whoName} addr={activeAddr} entries={(wb.log || []).filter((x) => x.sid === sheet.id && x.addr === activeAddr)} onClose={() => setModal(null)} onRestore={(v) => { writeRaw(sheet.id, sel.ar, sel.ac, v); setModal(null); toast("Restored the earlier value of " + activeAddr + "."); }} /> : null}
       {modal && modal.type === "viewcfg" && tbl ? <ViewConfigModal sheet={sheet} tbl={tbl} view={modal.view} onClose={() => setModal(null)} onSave={(v) => updSheet((s) => ({ ...s, views: s.views.map((x) => (x.id === v.id ? v : x)) }))} onDelete={(id) => updSheet((s) => ({ ...s, views: s.views.filter((x) => x.id !== id), activeView: s.activeView === id ? "grid" : s.activeView }))} /> : null}
       {modal && modal.type === "form" && tbl ? <FormModal sheet={sheet} values={comp.values} tbl={tbl} preset={modal.preset} onClose={() => setModal(null)} onSubmit={(vals) => { const r = addRecord(vals); toast("Added as row " + (r + 1) + "."); }} /> : null}
       {modal && modal.type === "automations" && tbl ? <AutomationsModal sheet={sheet} tbl={tbl} onClose={() => setModal(null)} onSave={(list) => { updSheet((s) => ({ ...s, automations: list })); toast(list.filter((a) => a.on).length + " automation(s) active on " + sheet.name + "."); }} /> : null}
