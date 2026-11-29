@@ -4,7 +4,7 @@
 const ROWHDR = 46; const COLHDR = 24; const DEFAULT_W = 100; const DEFAULT_H = 26;
 const TEXT_COLORS = {
   muted: "text-slate-500 dark:text-slate-400", red: "text-rose-600 dark:text-rose-400", green: "text-emerald-700 dark:text-emerald-400",
-  amber: "text-amber-700 dark:text-amber-400", blue: "text-sky-700 dark:text-sky-400", purple: "text-violet-700 dark:text-violet-400", slate: "text-slate-900 dark:text-slate-100",
+  amber: "text-amber-700 dark:text-amber-400", blue: "text-sky-700 dark:text-sky-400", black: "text-slate-900 dark:text-slate-100", magenta: "text-fuchsia-600 dark:text-fuchsia-400", cyan: "text-cyan-600 dark:text-cyan-400", yellow: "text-yellow-600 dark:text-yellow-400", white: "text-white", purple: "text-violet-700 dark:text-violet-400", slate: "text-slate-900 dark:text-slate-100",
 };
 const FILLS = {
   head: "bg-slate-100 dark:bg-slate-800", total: "bg-amber-50 dark:bg-[#2a2416]", input: "bg-sky-50 dark:bg-[#11263a]", gold: "bg-amber-100 dark:bg-[#3a2f15]",
@@ -87,10 +87,11 @@ function Sparkline({ data, kind, w = 110, h = 18, color = "#c39a3e" }) {
 
 /* ---------- grid cell ---------- */
 const Cell = memo(function Cell(p) {
-  const { r, c, text, al, b, i, tc, fill, big, type, num, bool, spark, sparkKind, cfBg, cfBar, cfBarColor, selMask, active, hlColor, hlMask, xr, diff, tip, dd, handle, editor, stickyTop, stickyLeft, z, err, slider, api, w, note, peer } = p;
+  const { r, c, text, al, b, i, tc, fill, big, type, num, bool, spark, sparkKind, cfBg, cfBar, cfBarColor, selMask, active, hlColor, hlMask, xr, diff, tip, dd, handle, editor, stickyTop, stickyLeft, z, err, slider, api, w, note, peer, cs, rs, bord, wrap, tbl, tf, cmt, lock } = p;
   const shadows = [];
   if (hlColor) { if (hlMask & 2) shadows.push(`inset 0 2px 0 ${hlColor}`); if (hlMask & 4) shadows.push(`inset -2px 0 0 ${hlColor}`); if (hlMask & 8) shadows.push(`inset 0 -2px 0 ${hlColor}`); if (hlMask & 16) shadows.push(`inset 2px 0 0 ${hlColor}`); }
   if (selMask && !active) { const sc = "#c39a3e"; if (selMask & 2) shadows.push(`inset 0 2px 0 ${sc}`); if (selMask & 4) shadows.push(`inset -2px 0 0 ${sc}`); if (selMask & 8) shadows.push(`inset 0 -2px 0 ${sc}`); if (selMask & 16) shadows.push(`inset 2px 0 0 ${sc}`); }
+  if (bord) { const bw = (k) => (k === 2 ? 2 : 1); const t = bord & 3, rr = (bord >> 2) & 3, bb = (bord >> 4) & 3, l = (bord >> 6) & 3; if (t) shadows.push(`inset 0 ${bw(t)}px 0 ${BORDER_C}`); if (rr) shadows.push(`inset -${bw(rr)}px 0 0 ${BORDER_C}`); if (bb) shadows.push(`inset 0 -${bw(bb)}px 0 ${BORDER_C}`); if (l) shadows.push(`inset ${bw(l)}px 0 0 ${BORDER_C}`); }
   if (peer) shadows.push(`inset 0 0 0 2px ${peer.color}`);
   if (active) shadows.push("inset 0 0 0 2px #b7791f");
   const layers = [];
@@ -102,7 +103,8 @@ const Cell = memo(function Cell(p) {
   if (stickyTop !== null || stickyLeft !== null) { style.position = "sticky"; if (stickyTop !== null) style.top = stickyTop; if (stickyLeft !== null) style.left = stickyLeft; style.zIndex = z; }
   if (editor) { style.overflow = "visible"; style.zIndex = 60; }
   const align = al === "c" ? "justify-center text-center" : al === "r" ? "justify-end text-right" : al === "l" ? "justify-start text-left" : typeof num === "number" && !type ? "justify-end text-right" : "justify-start text-left";
-  const fillCls = fill && FILLS[fill] ? FILLS[fill] : "bg-white dark:bg-slate-900";
+  const fillCls = fill && FILLS[fill] ? FILLS[fill] : tbl === "th" ? "bg-slate-700 dark:bg-slate-700" : tbl === "band" ? "bg-slate-50 dark:bg-slate-800/60" : tbl === "tot" ? "bg-slate-100 dark:bg-slate-800" : "bg-white dark:bg-slate-900";
+  if (editor) { /* editing overlays the cell */ }
   let content;
   if (editor) content = editor;
   else if (type === "checkbox") content = (
@@ -117,13 +119,15 @@ const Cell = memo(function Cell(p) {
       <span className="shrink-0 text-right text-[12px] font-semibold tabular-nums text-amber-700 dark:text-amber-300">{text}</span>
     </span>
   );
-  else content = <span className={"truncate " + (err ? "text-rose-600 dark:text-rose-400 font-semibold" : "")}>{text}</span>;
+  else content = <span className={(wrap ? "whitespace-normal break-words py-0.5 leading-[1.25] " : "truncate ") + (err ? "text-rose-600 dark:text-rose-400 font-semibold" : "")}>{text}</span>;
   return (
-    <td data-r={r} data-c={c} title={tip || undefined} style={style}
-      className={"relative border-b border-r border-slate-200 dark:border-slate-700/80 px-1.5 text-[13px] leading-none whitespace-nowrap overflow-hidden select-none " + fillCls + " " + (tc && TEXT_COLORS[tc] ? TEXT_COLORS[tc] : "text-slate-800 dark:text-slate-100") + (b ? " font-semibold" : "") + (i ? " italic" : "") + (big ? " text-[16px] font-display font-bold" : "")}>
+    <td data-r={r} data-c={c} title={tip || undefined} style={style} colSpan={cs > 1 ? cs : undefined} rowSpan={rs > 1 ? rs : undefined}
+      className={"relative border-b border-r border-slate-200 dark:border-slate-700/80 px-1.5 text-[13px] leading-none overflow-hidden select-none " + (wrap ? "whitespace-normal align-top " : "whitespace-nowrap ") + fillCls + " " + (tc && TEXT_COLORS[tc] ? TEXT_COLORS[tc] : tbl === "th" ? "text-white" : "text-slate-800 dark:text-slate-100") + (b ? " font-semibold" : "") + (i ? " italic" : "") + (big ? " text-[16px] font-display font-bold" : "")}>
       {cfBar ? <span className="pointer-events-none absolute inset-y-[4px] left-0 rounded-r-sm" style={{ width: (cfBar * 100).toFixed(1) + "%", background: cfBarColor }} /> : null}
-      <span className={"relative flex h-full items-center gap-1 " + align}>{content}{dd && !editor ? <span data-act="dd" className="ml-auto shrink-0 cursor-pointer rounded p-[1px] text-slate-400 hover:bg-slate-200 hover:text-slate-700 dark:hover:bg-slate-700"><ChevronDown size={12} /></span> : null}</span>
+      <span className={"relative flex h-full gap-1 " + (wrap ? "items-start pt-1 " : "items-center ") + align}>{content}{tf ? <span data-act="tf" title="Filter and sort" className={"ml-auto shrink-0 cursor-pointer rounded p-[1px] " + (tf === 2 ? "bg-amber-400 text-slate-900" : "text-slate-300 hover:bg-slate-600 hover:text-white")}><Filter size={11} /></span> : null}{dd && !editor ? <span data-act="dd" className="ml-auto shrink-0 cursor-pointer rounded p-[1px] text-slate-400 hover:bg-slate-200 hover:text-slate-700 dark:hover:bg-slate-700"><ChevronDown size={12} /></span> : null}</span>
       {peer ? <span title={peer.name + (peer.editing ? " is editing" : " is here")} className="absolute right-0 top-0 z-[5] rounded-bl px-1 text-[9px] font-bold leading-[12px] text-white" style={{ background: peer.color }}>{peer.label}{peer.editing ? "…" : ""}</span> : null}
+      {cmt ? <span aria-hidden="true" className={"pointer-events-none absolute left-0 top-0 h-0 w-0 border-r-[7px] border-t-[7px] border-r-transparent " + (cmt === 2 ? "border-t-violet-500" : "border-t-slate-400")} /> : null}
+      {lock ? <Lock size={9} aria-hidden="true" className="pointer-events-none absolute bottom-[2px] right-[2px] text-slate-400" /> : null}
       {note ? <span aria-hidden="true" className="pointer-events-none absolute right-0 top-0 h-0 w-0 border-l-[7px] border-t-[7px] border-l-transparent border-t-amber-500" /> : null}
       {handle ? <span data-act="fill" title="Drag to fill" className="absolute bottom-[-1px] right-[-1px] z-10 h-[8px] w-[8px] cursor-crosshair border border-white bg-amber-600 dark:border-slate-900" /> : null}
     </td>
@@ -131,10 +135,12 @@ const Cell = memo(function Cell(p) {
 });
 
 /* ---------- grid ---------- */
-const Grid = memo(function Grid({ peerMap, sheet, comp, sel, editing, editor, hlMap, xrMap, cfMap, diffMap, hidden, api, gridRef, scrollRef, onKeyDown, fillPreview, dark, onAddRows }) {
-  const cols = sheet.cols; const rows = sheet.rows;
+const BORDER_C = "#475569";
+const Grid = memo(function Grid({ peerMap, sheet, comp, sel, editing, editor, hlMap, xrMap, cfMap, diffMap, hidden, hiddenCols, api, gridRef, scrollRef, onKeyDown, fillPreview, dark, onAddRows, zoom, tableMap, groups, cmtMap, lockMap, valOpts }) {
+  const rows = sheet.rows;
   const colW = (c) => sheet.colW[c] || DEFAULT_W; const rowH = (r) => sheet.rowH[r] || DEFAULT_H;
-  const totalW = ROWHDR + Array.from({ length: cols }, (_, c) => colW(c)).reduce((a, b) => a + b, 0);
+  const visCols = useMemo(() => { const o = []; for (let c = 0; c < sheet.cols; c++) if (!(hiddenCols && hiddenCols.has(c))) o.push(c); return o; }, [sheet.cols, hiddenCols]);
+  const totalW = ROWHDR + visCols.reduce((a, c) => a + colW(c), 0);
   const g = { r1: Math.min(sel.ar, sel.fr), r2: Math.max(sel.ar, sel.fr), c1: Math.min(sel.ac, sel.fc), c2: Math.max(sel.ac, sel.fc) };
   const fp = fillPreview;
   const onDown = (e) => { const td = e.target.closest("td[data-r]"); if (!td) return; api.cellMouseDown(+td.dataset.r, +td.dataset.c, e); };
@@ -142,7 +148,8 @@ const Grid = memo(function Grid({ peerMap, sheet, comp, sel, editing, editor, hl
   const onDbl = (e) => { const td = e.target.closest("td[data-r]"); if (!td) return; api.cellDblClick(+td.dataset.r, +td.dataset.c); };
   const onCtx = (e) => { const td = e.target.closest("td[data-r]"); if (!td) return; e.preventDefault(); api.cellContext(+td.dataset.r, +td.dataset.c, e); };
   const onTouch = (e) => { const t = e.touches[0]; const el = document.elementFromPoint(t.clientX, t.clientY); const td = el && el.closest && el.closest("td[data-r]"); if (td) api.cellTouch(+td.dataset.r, +td.dataset.c); };
-  const fr = sheet.freezeRow; const fc = sheet.freezeCol;
+  const fr = sheet.freezeRows !== undefined ? sheet.freezeRows : sheet.freezeRow ? 1 : 0;
+  const fc = sheet.freezeCols !== undefined ? sheet.freezeCols : sheet.freezeCol ? 1 : 0;
   const [view, setView] = useState({ top: 0, h: 1000 });
   useEffect(() => {
     const el = scrollRef.current; if (!el) return undefined; let raf = 0;
@@ -155,72 +162,103 @@ const Grid = memo(function Grid({ peerMap, sheet, comp, sel, editing, editor, hl
     for (let r = 0; r < rows; r++) { if (hidden && hidden.has(r)) continue; vis.push(r); tops.push(y); y += sheet.rowH[r] || DEFAULT_H; }
     return { vis, tops, total: y };
   }, [rows, sheet.rowH, hidden]);
+  // frozen offsets
+  const frozenTop = new Map(); { let y = COLHDR; for (const r of layout.vis) { if (r >= fr) break; frozenTop.set(r, y); y += rowH(r); } }
+  const frozenLeft = new Map(); { let x = ROWHDR; for (const c of visCols) { if (c >= fc) break; frozenLeft.set(c, x); x += colW(c); } }
+  const z = zoom || 1;
+  const { vis, tops, total } = layout;
+  const nFrozen = vis.filter((r) => r < fr).length;
+  const frozenH = nFrozen ? tops[nFrozen - 1] + rowH(vis[nFrozen - 1]) : 0;
+  const lo = Math.max(0, view.top / z - COLHDR - 500), hi = view.top / z + view.h / z + 500;
+  let i0 = nFrozen, i1 = vis.length - 1;
+  { let a = nFrozen, b = vis.length - 1; while (a < b) { const m = (a + b) >> 1; if (tops[m] + rowH(vis[m]) < lo) a = m + 1; else b = m; } i0 = Math.max(nFrozen, a); }
+  { let a = i0, b = vis.length - 1; while (a < b) { const m = (a + b + 1) >> 1; if (tops[m] > hi) b = m - 1; else a = m; } i1 = a; }
+  const rendered = new Set(); for (let k = 0; k < nFrozen; k++) rendered.add(vis[k]); for (let k = i0; k <= i1 && k < vis.length; k++) rendered.add(vis[k]);
+  // merges: anchor -> spans over rendered rows / visible cols; covered cells skipped
+  const mergeInfo = useMemo(() => {
+    const anchors = new Map(); const covered = new Map();
+    for (const m of sheet.merges || []) { const mg = parseRangeA1(m); if (!mg) continue; anchors.set(A(mg.r1, mg.c1), mg); for (let r = mg.r1; r <= mg.r2; r++) for (let c = mg.c1; c <= mg.c2; c++) if (r !== mg.r1 || c !== mg.c1) covered.set(A(r, c), A(mg.r1, mg.c1)); }
+    return { anchors, covered };
+  }, [sheet.merges]);
+  const groupAt = useMemo(() => { const m = new Map(); (groups || []).forEach((gr, i) => { for (let r = gr.r1; r <= gr.r2; r++) m.set(r, { gr, i, first: r === gr.r1, last: r === gr.r2 }); }); return m; }, [groups]);
+  const toggleAt = useMemo(() => { const m = new Map(); (groups || []).forEach((gr, i) => { if (gr.collapsed) m.set(gr.r1 > 0 ? gr.r1 - 1 : gr.r2 + 1, i); }); return m; }, [groups]);
   const renderRow = (r) => {
     const tds = [];
     const rowSel = r >= g.r1 && r <= g.r2;
+    const isFr = frozenTop.has(r); const ga = groupAt.get(r); const tg = toggleAt.get(r);
     tds.push(
-      <th key="h" data-row={r} onMouseDown={(e) => api.rowHeaderDown(r, e)} style={{ position: "sticky", left: 0, zIndex: fr && r === 0 ? 34 : 20, top: fr && r === 0 ? COLHDR : undefined }}
+      <th key="h" data-row={r} onMouseDown={(e) => api.rowHeaderDown(r, e)} style={{ position: "sticky", left: 0, zIndex: isFr ? 34 : 20, top: isFr ? frozenTop.get(r) : undefined, boxShadow: ga ? "inset 3px 0 0 #c39a3e" : undefined }}
         className={"relative border-b border-r border-slate-200 dark:border-slate-700 text-[11px] font-medium tabular-nums select-none " + (rowSel ? "bg-amber-100 text-amber-900 dark:bg-amber-900/40 dark:text-amber-200" : "bg-slate-50 text-slate-500 dark:bg-slate-950 dark:text-slate-400")}>
+        {ga && ga.first ? <button type="button" aria-label="Collapse group" onMouseDown={(e) => { e.stopPropagation(); api.toggleGroup(ga.i); }} className="absolute left-[3px] top-1/2 z-10 flex h-3.5 w-3.5 -translate-y-1/2 items-center justify-center rounded-sm border border-amber-500 bg-white text-[10px] leading-none text-amber-700 dark:bg-slate-900">−</button> : null}
+        {tg !== undefined ? <button type="button" aria-label="Expand group" onMouseDown={(e) => { e.stopPropagation(); api.toggleGroup(tg); }} className="absolute left-[3px] top-1/2 z-10 flex h-3.5 w-3.5 -translate-y-1/2 items-center justify-center rounded-sm border border-amber-500 bg-amber-500 text-[10px] leading-none text-white">+</button> : null}
         {r + 1}
-        <span onMouseDown={(e) => { e.stopPropagation(); api.rowResizeStart(r, e); }} className="absolute bottom-[-3px] left-0 right-0 z-10 h-[6px] cursor-row-resize" />
+        <span onMouseDown={(e) => { e.stopPropagation(); api.rowResizeStart(r, e); }} onDoubleClick={(e) => { e.stopPropagation(); api.autoFitRow(r); }} className="absolute bottom-[-3px] left-0 right-0 z-10 h-[6px] cursor-row-resize" />
       </th>
     );
-    for (let c = 0; c < cols; c++) {
-      const addr = A(r, c); const cell = sheet.cells[addr]; const s = (cell && cell.s) || {};
+    for (const c of visCols) {
+      const addr = A(r, c);
+      const cov = mergeInfo.covered.get(addr);
+      if (cov) { const ap = parseA1(cov); if (rendered.has(ap.r) && !(hidden && hidden.has(ap.r))) continue; }
+      const mg = mergeInfo.anchors.get(addr);
+      let cs = 1, rs = 1; if (mg) { cs = 0; for (let cc = mg.c1; cc <= mg.c2; cc++) if (!(hiddenCols && hiddenCols.has(cc))) cs++; rs = 0; for (let rr = mg.r1; rr <= mg.r2; rr++) if (rendered.has(rr)) rs++; }
+      const cell = sheet.cells[addr]; const s = (cell && cell.s) || {};
       const val = comp.values.get(addr); const v = val === undefined ? null : val;
       const raw = cell ? cell.v : undefined;
       let fmt = s.fmt; if (!fmt && typeof raw === "string" && DATE_FN_RE.test(raw)) fmt = "date";
+      let text, nfColor = null; if (isSpark(v)) text = ""; else if (s.nf) { const fcx = formatCustom(v, s.nf); text = fcx.t; nfColor = fcx.color; } else text = formatValue(v, fmt, s.dec);
       const inSel = rowSel && c >= g.c1 && c <= g.c2;
       let selMask = 0; if (inSel) selMask = 1 | (r === g.r1 ? 2 : 0) | (c === g.c2 ? 4 : 0) | (r === g.r2 ? 8 : 0) | (c === g.c1 ? 16 : 0);
       const isActive = r === sel.ar && c === sel.ac;
       let hl = hlMap && hlMap.get(addr);
       if (fp && r >= fp.r1 && r <= fp.r2 && c >= fp.c1 && c <= fp.c2) hl = { color: "#64748b", mask: (r === fp.r1 ? 2 : 0) | (c === fp.c2 ? 4 : 0) | (r === fp.r2 ? 8 : 0) | (c === fp.c1 ? 16 : 0) };
       const cf = cfMap && cfMap.get(addr); const df = diffMap && diffMap.get(addr); const nt = sheet.notes && sheet.notes[addr];
-      const stickyTop = fr && r === 0 ? COLHDR : null; const stickyLeft = fc && c === 0 ? ROWHDR : null;
+      const stickyTop = frozenTop.has(r) ? frozenTop.get(r) : null; const stickyLeft = frozenLeft.has(c) ? frozenLeft.get(c) : null;
       const type = s.type || (sheet.sliders && sheet.sliders[addr] ? "slider" : null);
       const isEditing = editing && editing.r === r && editing.c === c;
+      const tb = tableMap ? tableMap.get(addr) : null;
+      const bord = (s.bt || 0) | ((s.br || 0) << 2) | ((s.bb || 0) << 4) | ((s.bl || 0) << 6);
+      const cm = cmtMap ? cmtMap.get(addr) : null;
+      const hasDd = !!(valOpts ? valOpts(addr) : sheet.validation && sheet.validation[addr]);
       tds.push(
-        <Cell key={c} r={r} c={c} w={colW(c)} api={api}
-          text={isSpark(v) ? "" : formatValue(v, fmt, s.dec)} al={s.al || null} b={!!s.b} i={!!s.i} tc={s.c || null} fill={s.bg || null} big={s.size === "lg"}
+        <Cell key={c} r={r} c={c} w={mg ? 0 : colW(c)} api={api} cs={cs} rs={rs}
+          text={text} al={s.al || (mg ? "c" : null)} b={!!s.b || (tb && tb.k === "th")} i={!!s.i} tc={nfColor || s.c || null} fill={s.bg || null} big={s.size === "lg"}
           type={type === "slider" ? null : type} slider={type === "slider" ? sheet.sliders[addr] : null}
           num={typeof v === "number" ? v : null} bool={v === true || (typeof v === "string" && v.toUpperCase() === "TRUE")}
           spark={isSpark(v) ? v.spark : null} sparkKind={isSpark(v) ? v.kind : null}
           cfBg={cf ? cf.bg || null : null} cfBar={cf ? cf.bar || 0 : 0} cfBarColor={cf ? cf.barColor || null : null}
           selMask={selMask} active={isActive} hlColor={hl ? hl.color : null} hlMask={hl ? hl.mask : 0}
           xr={xrMap ? xrMap.get(addr) || null : null} diff={df ? df.kind : null}
-          peer={peerMap ? peerMap.get(addr) || null : null} note={!!nt} tip={df ? `${df.kind === "add" ? "Added" : df.kind === "clear" ? "Cleared" : "Edited"}\nBefore: ${df.before === "" ? "(blank)" : df.before}\nNow: ${df.after === "" ? "(blank)" : df.after}` : isErr(v) && v.msg ? v.err + " — " + v.msg : nt ? "Note: " + nt.t : null}
-          dd={!!(sheet.validation && sheet.validation[addr])} handle={r === g.r2 && c === g.c2 && !editing}
-          editor={isEditing ? editor : null} err={isErr(v)}
+          peer={peerMap ? peerMap.get(addr) || null : null} note={!!nt} cmt={cm ? (cm.open ? 2 : 1) : 0} lock={lockMap ? !!lockMap.get(addr) : false}
+          tip={df ? `${df.kind === "add" ? "Added" : df.kind === "clear" ? "Cleared" : "Edited"}\nBefore: ${df.before === "" ? "(blank)" : df.before}\nNow: ${df.after === "" ? "(blank)" : df.after}` : isErr(v) && v.msg ? v.err + " — " + v.msg : nt ? "Note: " + nt.t : cm ? cm.tip : null}
+          dd={hasDd} handle={r === g.r2 && c === g.c2 && !editing}
+          editor={isEditing ? editor : null} err={isErr(v)} bord={bord} wrap={!!s.wrap}
+          tbl={tb && !s.bg ? tb.k : null} tf={tb && tb.k === "th" ? (tb.filtered ? 2 : 1) : 0}
           stickyTop={stickyTop} stickyLeft={stickyLeft} z={stickyTop !== null && stickyLeft !== null ? 32 : stickyTop !== null ? 26 : 18} />
       );
     }
     return <tr key={r} style={{ height: rowH(r) }}>{tds}</tr>;
   };
-  const { vis, tops, total } = layout;
-  const lo = Math.max(0, view.top - COLHDR - 500), hi = view.top + view.h + 500;
-  let i0 = 0, i1 = vis.length - 1;
-  { let a = 0, b = vis.length - 1; while (a < b) { const m = (a + b) >> 1; if (tops[m] + rowH(vis[m]) < lo) a = m + 1; else b = m; } i0 = a; }
-  { let a = i0, b = vis.length - 1; while (a < b) { const m = (a + b + 1) >> 1; if (tops[m] > hi) b = m - 1; else a = m; } i1 = a; }
+  const span = visCols.length + 1;
   const body = [];
-  const frozen0 = fr && vis[0] === 0;
-  if (frozen0 && i0 > 0) body.push(renderRow(0));
-  const topGap = vis.length ? tops[i0] - (frozen0 && i0 > 0 ? rowH(0) : 0) : 0;
-  if (topGap > 0) body.push(<tr key="gap-top" aria-hidden="true" style={{ height: topGap }}><td colSpan={cols + 1} style={{ padding: 0, border: 0 }} /></tr>);
+  for (let k = 0; k < nFrozen; k++) body.push(renderRow(vis[k]));
+  const topGap = vis.length && i0 < vis.length ? tops[i0] - frozenH : 0;
+  if (topGap > 0) body.push(<tr key="gap-top" aria-hidden="true" style={{ height: topGap }}><td colSpan={span} style={{ padding: 0, border: 0 }} /></tr>);
   for (let k = i0; k <= i1 && k < vis.length; k++) body.push(renderRow(vis[k]));
-  const botGap = vis.length ? total - (tops[i1] + rowH(vis[i1])) : 0;
-  if (botGap > 0) body.push(<tr key="gap-bot" aria-hidden="true" style={{ height: botGap }}><td colSpan={cols + 1} style={{ padding: 0, border: 0 }} /></tr>);
+  const botGap = vis.length && i1 < vis.length ? total - (tops[i1] + rowH(vis[i1])) : 0;
+  if (botGap > 0) body.push(<tr key="gap-bot" aria-hidden="true" style={{ height: botGap }}><td colSpan={span} style={{ padding: 0, border: 0 }} /></tr>);
   return (
     <div ref={scrollRef} className="relative min-h-0 flex-1 overflow-auto bg-white dark:bg-slate-900 hm-scroll" onKeyDown={onKeyDown}>
-      <div ref={gridRef} tabIndex={0} className="outline-none" aria-label="Spreadsheet grid">
+      <div ref={gridRef} tabIndex={0} className="outline-none" aria-label="Spreadsheet grid" style={z !== 1 ? { zoom: z } : undefined}>
         <table className="border-separate" style={{ borderSpacing: 0, tableLayout: "fixed", width: totalW }}>
-          <colgroup><col style={{ width: ROWHDR }} />{Array.from({ length: cols }, (_, c) => <col key={c} style={{ width: colW(c) }} />)}</colgroup>
+          <colgroup><col style={{ width: ROWHDR }} />{visCols.map((c) => <col key={c} style={{ width: colW(c) }} />)}</colgroup>
           <thead>
             <tr style={{ height: COLHDR }}>
               <th onMouseDown={() => api.selectAll()} style={{ position: "sticky", top: 0, left: 0, zIndex: 40 }} className="border-b border-r border-slate-200 bg-slate-100 dark:border-slate-700 dark:bg-slate-950" title="Select all" />
-              {Array.from({ length: cols }, (_, c) => {
-                const colSel = c >= g.c1 && c <= g.c2;
+              {visCols.map((c, idx) => {
+                const colSel = c >= g.c1 && c <= g.c2; const isFc = frozenLeft.has(c); const hiddenBefore = idx > 0 && visCols[idx - 1] !== c - 1;
                 return (
-                  <th key={c} onMouseDown={(e) => api.colHeaderDown(c, e)} style={{ position: "sticky", top: 0, zIndex: fc && c === 0 ? 38 : 30, left: fc && c === 0 ? ROWHDR : undefined }}
+                  <th key={c} onMouseDown={(e) => api.colHeaderDown(c, e)} style={{ position: "sticky", top: 0, zIndex: isFc ? 38 : 30, left: isFc ? frozenLeft.get(c) : undefined, boxShadow: hiddenBefore ? "inset 2px 0 0 #c39a3e" : undefined }}
+                    title={hiddenBefore ? "Hidden columns before " + colName(c) + " — right-click to unhide" : undefined}
                     className={"relative border-b border-r border-slate-200 dark:border-slate-700 text-[11px] font-semibold select-none " + (colSel ? "bg-amber-100 text-amber-900 dark:bg-amber-900/40 dark:text-amber-200" : "bg-slate-50 text-slate-500 dark:bg-slate-950 dark:text-slate-400") + (sheet.filter && sheet.filter.c === c ? " underline decoration-amber-500 decoration-2" : "")}>
                     {colName(c)}
                     <span onMouseDown={(e) => { e.stopPropagation(); api.colResizeStart(c, e); }} onDoubleClick={(e) => { e.stopPropagation(); api.autoFit(c); }} className="absolute right-[-3px] top-0 z-10 h-full w-[6px] cursor-col-resize" title="Drag to resize, double-click to fit" />
@@ -317,10 +355,19 @@ function ChartView({ data, chart, dark, height = 220 }) {
   else if (chart.type === "area") el = <AreaChart {...common}>{cg}{xa}{ya}<Tooltip {...tt} />{leg}{vis.map((s, i) => <Area key={s.name} type="monotone" dataKey={s.name} stroke={CHART_PALETTE[i % 7]} fill={CHART_PALETTE[i % 7]} fillOpacity={0.18} strokeWidth={2} isAnimationActive={false} />)}</AreaChart>;
   else if (chart.type === "pie" || chart.type === "donut") { const s = vis[0]; const rows = data.rows.filter((r) => typeof r[s.name] === "number" && r[s.name] > 0); el = <PieChart><Tooltip {...tt} /><Legend wrapperStyle={{ fontSize: 11, color: axis }} /><Pie data={rows} dataKey={s.name} nameKey="label" innerRadius={chart.type === "donut" ? "52%" : 0} outerRadius="80%" paddingAngle={chart.type === "donut" ? 2 : 0} stroke={dark ? "#0f172a" : "#fff"} isAnimationActive={false}>{rows.map((_, i) => <PieCell key={i} fill={CHART_PALETTE[i % 7]} />)}</Pie></PieChart>; }
   else if (chart.type === "scatter") { const sx = vis[0], sy = vis[1] || data.series.find((s) => s.name !== sx.name) || sx; const pts = data.rows.map((r) => ({ x: r[sx.name], y: r[sy.name], label: r.label })).filter((p) => typeof p.x === "number" && typeof p.y === "number"); el = <ScatterChart margin={common.margin}><CartesianGrid stroke={grid} /><XAxis type="number" dataKey="x" name={sx.name} tick={{ fill: axis, fontSize: 11 }} tickFormatter={(v) => fmt(v, sx)} /><YAxis type="number" dataKey="y" name={sy.name} tick={{ fill: axis, fontSize: 11 }} tickFormatter={(v) => fmt(v, sy)} width={58} /><ZAxis range={[60, 60]} /><Tooltip {...tt} formatter={(v, n) => [fmt(v, n === sx.name ? sx : sy), n]} /><Scatter data={pts} fill={CHART_PALETTE[0]} isAnimationActive={false} /></ScatterChart>; }
+  else if (chart.type === "combo") { const [first, ...rest] = vis; el = <ComposedChart {...common}>{cg}{xa}<YAxis yAxisId="l" tick={{ fill: axis, fontSize: 11 }} tickLine={false} axisLine={false} tickFormatter={(v) => fmt(v, first)} width={58} />{rest.length ? <YAxis yAxisId="r" orientation="right" tick={{ fill: axis, fontSize: 11 }} tickLine={false} axisLine={false} tickFormatter={(v) => fmt(v, rest[0])} width={52} /> : null}<Tooltip {...tt} /><Legend wrapperStyle={{ fontSize: 11, color: axis }} /><Bar yAxisId="l" dataKey={first.name} fill={CHART_PALETTE[0]} radius={[3, 3, 0, 0]} maxBarSize={38} isAnimationActive={false} />{rest.map((s, i) => <Line key={s.name} yAxisId="r" type="monotone" dataKey={s.name} stroke={CHART_PALETTE[(i + 1) % 7]} strokeWidth={2.2} dot={{ r: 2.5 }} isAnimationActive={false} />)}</ComposedChart>; }
+  else if (chart.type === "waterfall") {
+    const s = vis[0]; let run = 0; const rows = data.rows.map((r) => { const v = typeof r[s.name] === "number" ? r[s.name] : 0; const isTotal = /total|net|closing|end/i.test(r.label); const base = isTotal ? 0 : v >= 0 ? run : run + v; const out = { label: r.label, base: Math.max(0, base), up: !isTotal && v >= 0 ? v : 0, down: !isTotal && v < 0 ? -v : 0, total: isTotal ? v : 0, raw: v }; run = isTotal ? v : run + v; return out; });
+    el = <BarChart data={rows} margin={common.margin}>{cg}{xa}{ya}<Tooltip {...tt} formatter={(v, n, p) => (n === "base" ? [null, null] : [fmt(p.payload.raw, s), n === "up" ? "Increase" : n === "down" ? "Decrease" : "Total"])} /><Bar dataKey="base" stackId="w" fill="transparent" isAnimationActive={false} /><Bar dataKey="up" stackId="w" fill="#059669" isAnimationActive={false} /><Bar dataKey="down" stackId="w" fill="#e11d48" isAnimationActive={false} /><Bar dataKey="total" stackId="w" fill={CHART_PALETTE[1]} radius={[3, 3, 0, 0]} isAnimationActive={false} /></BarChart>;
+  }
+  else if (chart.type === "pareto") { const s = vis[0]; const sorted = data.rows.filter((r) => typeof r[s.name] === "number").sort((a, b) => b[s.name] - a[s.name]); const tot = sorted.reduce((a, r) => a + r[s.name], 0) || 1; let cum = 0; const rows = sorted.map((r) => { cum += r[s.name]; return { label: r.label, [s.name]: r[s.name], "Cumulative %": cum / tot }; }); el = <ComposedChart data={rows} margin={common.margin}>{cg}{xa}<YAxis yAxisId="l" tick={{ fill: axis, fontSize: 11 }} tickLine={false} axisLine={false} tickFormatter={(v) => fmt(v, s)} width={58} /><YAxis yAxisId="r" orientation="right" domain={[0, 1]} tick={{ fill: axis, fontSize: 11 }} tickLine={false} axisLine={false} tickFormatter={(v) => Math.round(v * 100) + "%"} width={40} /><Tooltip {...tt} formatter={(v, n) => [n === "Cumulative %" ? formatValue(v, "pct", 1) : fmt(v, s), n]} /><Bar yAxisId="l" dataKey={s.name} fill={CHART_PALETTE[0]} radius={[3, 3, 0, 0]} isAnimationActive={false} /><Line yAxisId="r" type="monotone" dataKey="Cumulative %" stroke={CHART_PALETTE[1]} strokeWidth={2} dot={{ r: 2.5 }} isAnimationActive={false} /><ReferenceLine yAxisId="r" y={0.8} stroke="#e11d48" strokeDasharray="4 3" /></ComposedChart>; }
+  else if (chart.type === "histogram") { const s = vis[0]; const nums = data.rows.map((r) => r[s.name]).filter((v) => typeof v === "number"); if (!nums.length) return <div className="flex h-24 items-center justify-center text-[12px] text-slate-500">No numbers to bin.</div>; const mn = Math.min(...nums), mx = Math.max(...nums); const k = Math.max(4, Math.min(20, Math.ceil(Math.sqrt(nums.length)))); const w = (mx - mn) / k || 1; const bins = Array.from({ length: k }, (_, i) => ({ label: fmt(mn + i * w, s) + "–" + fmt(mn + (i + 1) * w, s), Count: 0 })); nums.forEach((v) => { bins[Math.min(k - 1, Math.floor((v - mn) / w))].Count++; }); el = <BarChart data={bins} margin={common.margin}>{cg}<XAxis dataKey="label" tick={{ fill: axis, fontSize: 10 }} tickLine={false} axisLine={{ stroke: grid }} interval="preserveStartEnd" /><YAxis allowDecimals={false} tick={{ fill: axis, fontSize: 11 }} tickLine={false} axisLine={false} width={36} /><Tooltip {...tt} formatter={(v) => [v, "Count"]} /><Bar dataKey="Count" fill={CHART_PALETTE[0]} isAnimationActive={false} /></BarChart>; }
+  else if (chart.type === "treemap") { const s = vis[0]; const rows = data.rows.filter((r) => typeof r[s.name] === "number" && r[s.name] > 0).map((r, i) => ({ name: r.label, size: r[s.name], fill: CHART_PALETTE[i % 7] })); el = <Treemap data={rows} dataKey="size" nameKey="name" stroke={dark ? "#0f172a" : "#fff"} isAnimationActive={false} content={({ x, y, width, height, name, fill, size }) => (<g><rect x={x} y={y} width={width} height={height} fill={fill} stroke={dark ? "#0f172a" : "#fff"} />{width > 60 && height > 28 ? <><text x={x + 6} y={y + 16} fill="#fff" fontSize={11} fontWeight={600}>{String(name).slice(0, Math.floor(width / 7))}</text><text x={x + 6} y={y + 30} fill="#fff" fontSize={10} opacity={0.85}>{fmt(size, s)}</text></> : null}</g>)}><Tooltip {...tt} formatter={(v) => [fmt(v, s), s.name]} /></Treemap>; }
+  else if (chart.type === "funnel") { const s = vis[0]; const rows = data.rows.filter((r) => typeof r[s.name] === "number").map((r, i) => ({ name: r.label, value: r[s.name], fill: CHART_PALETTE[i % 7] })); el = <FunnelChart><Tooltip {...tt} formatter={(v) => [fmt(v, s), s.name]} /><Funnel dataKey="value" data={rows} isAnimationActive={false}><LabelList position="right" fill={axis} stroke="none" dataKey="name" fontSize={11} /></Funnel></FunnelChart>; }
   else el = <BarChart {...common}>{cg}{xa}{ya}<Tooltip {...tt} cursor={{ fill: dark ? "rgba(148,163,184,0.08)" : "rgba(15,23,42,0.04)" }} />{leg}{vis.map((s, i) => <Bar key={s.name} dataKey={s.name} fill={CHART_PALETTE[i % 7]} radius={[3, 3, 0, 0]} maxBarSize={38} isAnimationActive={false} />)}</BarChart>;
   return <div style={{ height }} className="w-full"><ResponsiveContainer width="100%" height="100%">{el}</ResponsiveContainer></div>;
 }
-const CHART_TYPES = [["bar", "Bar", BarChart3], ["line", "Line", LineIcon], ["area", "Area", AreaIcon], ["pie", "Pie", PieIcon], ["donut", "Donut", CircleDot], ["scatter", "Scatter", ScatterIcon]];
+const CHART_TYPES = [["bar", "Bar", BarChart3], ["line", "Line", LineIcon], ["area", "Area", AreaIcon], ["combo", "Combo bar + line (2 axes)", Layers], ["waterfall", "Waterfall", Rows3], ["pareto", "Pareto", Sigma], ["histogram", "Histogram", Columns3], ["pie", "Pie", PieIcon], ["donut", "Donut", CircleDot], ["treemap", "Treemap", LayoutGrid], ["funnel", "Funnel", Filter], ["scatter", "Scatter", ScatterIcon]];
 
 /* ---------- team badge (connection + who is here) ---------- */
 function TeamBadge({ team, whoName }) {

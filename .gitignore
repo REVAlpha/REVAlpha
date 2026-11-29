@@ -1,2 +1,3 @@
 node_modules/
 hm-sheets/build/
+hm-sheets/pyodide-dist/

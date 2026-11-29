@@ -75,6 +75,31 @@ const ACTIONS = [
   { id: "form", group: "Workspace", label: "New entry form", kw: ["form", "new entry", "add record", "add row"], hi: ["form bharo", "naya entry", "nayi entry", "record jodo"] },
   { id: "automations", group: "Workspace", label: "Automations", kw: ["automation", "rules", "when then", "trigger"], hi: ["apne aap", "automation banao", "niyam"] },
   { id: "aifill", group: "Workspace", label: "AI autofill a column", kw: ["ai autofill", "ai column", "fill with ai", "generate column"], hi: ["ai se bharo", "ai column", "ai likho"] },
+  // excel-class tools
+  { id: "table:create", group: "Excel", label: "Format as table (Excel Table)", kw: ["table", "format as table", "excel table", "structured reference"], hi: ["table banao", "table format"] },
+  { id: "fmt:custom", group: "Excel", label: "Custom number format…", kw: ["custom format", "number format", "format code"], hi: ["format badlo", "number format"] },
+  { id: "merge", group: "Excel", label: "Merge & centre", kw: ["merge", "merge cells", "merge and center"], hi: ["jodo cells", "merge karo"] },
+  { id: "borders", group: "Excel", label: "All borders", kw: ["borders", "border", "gridlines"], hi: ["border lagao", "line lagao"] },
+  { id: "wrap", group: "Excel", label: "Wrap text", kw: ["wrap", "wrap text", "multi line"], hi: ["text lapeto", "line todo"] },
+  { id: "hide:rows", group: "Excel", label: "Hide selected rows", kw: ["hide rows"], hi: ["rows chupao", "line chupao"] },
+  { id: "hide:cols", group: "Excel", label: "Hide selected columns", kw: ["hide columns"], hi: ["column chupao"] },
+  { id: "unhide", group: "Excel", label: "Unhide all rows and columns", kw: ["unhide", "show all"], hi: ["sab dikhao wapas"] },
+  { id: "group:rows", group: "Excel", label: "Group / ungroup rows (outline)", kw: ["group rows", "outline", "collapse"], hi: ["group karo", "samet do"] },
+  { id: "freeze:here", group: "Excel", label: "Freeze panes at this cell", kw: ["freeze panes", "freeze here"], hi: ["yahan lock karo"] },
+  { id: "zoom:in", group: "View", label: "Zoom in", kw: ["zoom in", "bigger"], hi: ["bada karo"] },
+  { id: "zoom:out", group: "View", label: "Zoom out", kw: ["zoom out", "smaller"], hi: ["chhota karo"] },
+  { id: "names", group: "Excel", label: "Name Manager — LAMBDA functions and named formulas", kw: ["name manager", "lambda", "custom function", "named range"], hi: ["apna function", "naam do"] },
+  { id: "forecast", group: "Excel", label: "Forecast Sheet (FORECAST.ETS)", kw: ["forecast", "forecast sheet", "predict", "trend"], hi: ["anumaan", "aage ka andaza", "forecast banao"] },
+  { id: "solver", group: "Excel", label: "Solver — optimise several inputs", kw: ["solver", "optimize", "optimise", "maximize", "minimize"], hi: ["sabse accha nikalo", "optimize karo"] },
+  { id: "datatable", group: "Excel", label: "What-If Data Table", kw: ["data table", "sensitivity", "what if table"], hi: ["agar table", "sensitivity table"] },
+  { id: "scenarios", group: "Excel", label: "Scenario Manager", kw: ["scenario", "scenario manager", "best case", "worst case"], hi: ["scenario banao", "halaat"] },
+  { id: "transform", group: "Excel", label: "Transform data (Power Query)", kw: ["power query", "transform", "clean data", "unpivot", "merge tables"], hi: ["data saaf karo", "query banao"] },
+  { id: "query:refresh", group: "Excel", label: "Refresh query", kw: ["refresh query", "reload data"], hi: ["query taaza karo"] },
+  { id: "flashfill", group: "Excel", label: "Flash Fill (Ctrl+E)", kw: ["flash fill", "fill by example", "pattern"], hi: ["udaharan se bharo", "pattern se bharo"] },
+  { id: "python", group: "Excel", label: "Python in a cell (pandas)", kw: ["python", "pandas", "py", "script"], hi: ["python chalao"] },
+  { id: "macros", group: "Team", label: "Macros — record and replay steps", kw: ["macro", "record macro", "automate steps", "script"], hi: ["macro banao", "record karo"] },
+  { id: "comments", group: "Team", label: "Comments and @mentions", kw: ["comment", "mention", "discuss", "thread"], hi: ["comment karo", "baat karo"] },
+  { id: "protect", group: "Team", label: "Lock cells (protected range)", kw: ["protect", "lock", "lock cells", "protected range"], hi: ["lock karo", "taala lagao"] },
   // power features
   { id: "slider", group: "Power", label: "Convert cell to Live What-If Slider…", kw: ["slider", "what if", "scenario", "live slider"], hi: ["slider banao", "agar to", "kya hoga agar", "what if karo"] },
   { id: "whatif", group: "Power", label: "What-If sliders panel", kw: ["what if panel", "scenario panel", "sliders"], hi: ["sab slider dikhao", "scenario dikhao"] },
@@ -108,11 +133,11 @@ function phraseScore(query, phrase) {
   const avg = total / qt.length; const coverage = Math.min(1, qt.length / pt.length);
   return avg * (0.85 + 0.15 * coverage);
 }
-function searchActions(query, customWords) {
-  const q = norm(query);
-  if (!q) return ACTIONS.filter((a) => ["Power", "Insights"].includes(a.group) || a.id === "fn:SUM").map((a) => ({ a, score: 1, via: "" }));
+function searchActions(query, customWords, extra) {
+  const q = norm(query); const ACTS = extra && extra.length ? [...ACTIONS, ...extra] : ACTIONS;
+  if (!q) return ACTS.filter((a) => ["Power", "Insights"].includes(a.group) || a.id === "fn:SUM").map((a) => ({ a, score: 1, via: "" }));
   const res = [];
-  for (const a of ACTIONS) {
+  for (const a of ACTS) {
     let best = phraseScore(q, a.label); let via = "";
     for (const k of a.kw) { const s = phraseScore(q, k); if (s > best) { best = s; via = ""; } }
     for (const h of a.hi) { const s = phraseScore(q, h) + 0.02; if (s > best) { best = s; via = h; } }

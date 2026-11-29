@@ -129,15 +129,37 @@ function makeStarterWorkbook() {
     pages: { "k:Raise weekend BAR by 8%": { body: "## Why\nWeekend pickup at Juhu is 12 points ahead of last year while BAR is flat.\n\n## Plan\n[x] Pull comp-set weekend rates\n[x] Check last 4 weekends' pickup\n[ ] Push +8% on Fri–Sat BAR in the channel manager\n[ ] Review pickup after 7 days\n\n> Owner: Revenue Manager. Revert if weekend pickup slows below last year.", ts: 0 } },
     automations: [{ id: "au1", on: true, when: { c: 3, op: "becomes", value: "Done" }, then: [{ type: "set", c: 8, value: "TRUE" }, { type: "set", c: 9, value: "today" }, { type: "notify", value: "Marked done. Completed date stamped." }] }],
   };
+  // Daily Occupancy: 120 days of sample portfolio occupancy for Forecast Sheet, Python and QUERY demos
+  const dd = {}; const DH = { b: 1, bg: "head" };
+  ["Date", "Occupancy %", "Rooms Sold", "ADR (₹)", "Room Revenue (₹)"].forEach((h, c) => setCell(dd, A(0, c), h, DH));
+  const d0 = parseDateText("2026-08-01"); let seed = 7; const rnd = () => { seed = (seed * 9301 + 49297) % 233280; return seed / 233280; };
+  for (let i = 0; i < 120; i++) {
+    const d = d0 + i; const w = ymd(d).w; const weekend = w === 5 || w === 6; const trend = 0.58 + i * 0.0013; const occ = Math.min(0.97, trend + (weekend ? 0.16 : 0) + (rnd() - 0.5) * 0.06);
+    const sold = Math.round(500 * occ); const adr = Math.round(7600 + (weekend ? 1400 : 0) + i * 6 + (rnd() - 0.5) * 500); const r = i + 1;
+    setCell(dd, A(r, 0), String(d), { fmt: "date" }); setCell(dd, A(r, 1), String(+occ.toFixed(4)), { fmt: "pct" }); setCell(dd, A(r, 2), String(sold)); setCell(dd, A(r, 3), String(adr), { fmt: "inr" }); setCell(dd, A(r, 4), `=C${r + 1}*D${r + 1}`, { fmt: "inr" });
+  }
+  setCell(dd, "G1", "Average occupancy by weekday (GROUPBY)", DH); setCell(dd, "H1", "", DH);
+  setCell(dd, "G2", '=GROUPBY(TEXT(A2:A121,"ddd"),B2:B121,AVERAGE,0,0,-2)');
+  setCell(dd, "G11", "Best 5 days by revenue (QUERY)", DH); setCell(dd, "H11", "", DH);
+  setCell(dd, "G12", '=QUERY(A1:E121,"select A, E order by E desc limit 5")');
+  setCell(dd, "G19", "Detected seasonality", DH); setCell(dd, "G20", "=FORECAST.ETS.SEASONALITY(B2:B121,A2:A121)");
+  setCell(dd, "G22", "RevPAR via your LAMBDA", DH); setCell(dd, "G23", "=REVPAR(AVERAGE(D2:D121),AVERAGE(B2:B121))", { fmt: "inr" });
+  for (let r = 2; r <= 9; r++) { setCell(dd, "H" + r, "", { fmt: "pct" }); }
+  for (let r = 13; r <= 17; r++) { setCell(dd, "G" + r, "", { fmt: "date" }); setCell(dd, "H" + r, "", { fmt: "inr" }); }
+  const s4 = { id: "s_daily", name: "Daily Occupancy", cells: dd, notes: { G2: { t: "Excel 2024 GROUPBY: one formula builds a summary table that spills.", ts: 0 } }, colW: { 0: 110, 1: 110, 2: 96, 3: 100, 4: 140, 6: 210, 7: 120 }, rowH: {}, rows: 1000, cols: 26, freezeRow: true, freezeCol: false, freezeRows: 1, freezeCols: 0,
+    cf: [{ id: "cfd", range: "B2:B121", type: "heat", color: "emerald" }], validation: {}, sliders: {}, filter: null, charts: [{ id: "chd", type: "line", range: "A1:B121", title: "Occupancy % (daily)", show: null }], views: [], pages: {}, automations: [], tables: [{ name: "Daily", range: "A1:E121", totals: false, banded: true, slicers: [] }], merges: [], hiddenRows: [], hiddenCols: [], groups: [] };
+  s2.protect = [{ id: "pr1", range: "B4", note: "OTA commission — owner only" }, { id: "pr2", range: "B6", note: "Days in month — owner only" }];
+  s1.tables = [{ name: "Hotels", range: "A1:T11", totals: false, banded: false, slicers: [2, 11] }];
+  s3.tables = [{ name: "Actions", range: "A1:J9", totals: false, banded: true, slicers: [2, 6] }];
   s1.views = [{ id: "v_pboard", type: "board", name: "Status board", groupBy: 11, title: 1, fields: [2, 4, 5, 10] }, { id: "v_pgal", type: "gallery", name: "Gallery", title: 1, fields: [2, 3, 4, 7, 10, 11] }];
   return {
-    version: 2, title: "HM Portfolio Workbook — Nov 2026", sheets: [s1, s2, s3], activeSheet: s1.id,
-    names: { OTACommission: { sheet: s2.id, ref: "B4" }, TargetOcc: { sheet: s2.id, ref: "B5" }, DaysInMonth: { sheet: s2.id, ref: "B6" } },
+    version: 2, title: "HM Portfolio Workbook — Nov 2026", sheets: [s1, s2, s3, s4], activeSheet: s1.id, scenarios: [], macros: [],
+    names: { OTACommission: { sheet: s2.id, ref: "B4" }, TargetOcc: { sheet: s2.id, ref: "B5" }, DaysInMonth: { sheet: s2.id, ref: "B6" }, REVPAR: { formula: "=LAMBDA(arr, occ, arr * occ)", desc: "RevPAR = ARR × Occupancy %" }, NETREV: { formula: "=LAMBDA(gross, share, gross - gross * share * OTACommission)", desc: "Net revenue after OTA commission" } },
     snapshots: [], log: [],
   };
 }
-function makeBlankSheet(name) { return { id: "s_" + uid(), name, cells: {}, notes: {}, views: [], activeView: "grid", pages: {}, automations: [], colW: {}, rowH: {}, rows: 1000, cols: 26, freezeRow: false, freezeCol: false, cf: [], validation: {}, sliders: {}, filter: null, charts: [] }; }
-function makeBlankWorkbook() { const s = makeBlankSheet("Sheet1"); return { version: 2, title: "Untitled Workbook", sheets: [s], activeSheet: s.id, names: {}, snapshots: [], log: [] }; }
+function makeBlankSheet(name) { return { id: "s_" + uid(), name, cells: {}, notes: {}, views: [], activeView: "grid", pages: {}, automations: [], tables: [], merges: [], hiddenRows: [], hiddenCols: [], groups: [], protect: [], comments: {}, colW: {}, rowH: {}, rows: 1000, cols: 26, freezeRow: false, freezeCol: false, cf: [], validation: {}, sliders: {}, filter: null, charts: [] }; }
+function makeBlankWorkbook() { const s = makeBlankSheet("Sheet1"); return { version: 2, title: "Untitled Workbook", sheets: [s], activeSheet: s.id, names: {}, snapshots: [], log: [], scenarios: [], macros: [] }; }
 
 const LS = {
   get(k, d) { try { const v = window.localStorage.getItem(k); return v === null ? d : JSON.parse(v); } catch (e) { return d; } },
@@ -146,8 +168,8 @@ const LS = {
 };
 function validWorkbook(w) { return w && Array.isArray(w.sheets) && w.sheets.length && w.sheets.every((s) => s && s.id && s.name && s.cells && typeof s.cells === "object"); }
 function normalizeWorkbook(w) {
-  const out = { version: 2, title: w.title || "Untitled Workbook", names: w.names || {}, snapshots: Array.isArray(w.snapshots) ? w.snapshots : [], log: Array.isArray(w.log) ? w.log.slice(-500) : [], activeSheet: w.activeSheet };
-  out.sheets = w.sheets.map((s) => { const o = { colW: {}, rowH: {}, rows: 1000, cols: 26, freezeRow: false, freezeCol: false, cf: [], validation: {}, sliders: {}, notes: {}, filter: null, charts: [], views: [], activeView: "grid", pages: {}, automations: [], ...s }; o.rows = Math.max(o.rows || 0, 1000); if (!o.notes) o.notes = {}; return o; });
+  const out = { version: 2, title: w.title || "Untitled Workbook", names: w.names || {}, snapshots: Array.isArray(w.snapshots) ? w.snapshots : [], log: Array.isArray(w.log) ? w.log.slice(-500) : [], scenarios: Array.isArray(w.scenarios) ? w.scenarios : [], macros: Array.isArray(w.macros) ? w.macros : [], activeSheet: w.activeSheet };
+  out.sheets = w.sheets.map((s) => { const o = { colW: {}, rowH: {}, rows: 1000, cols: 26, freezeRow: false, freezeCol: false, cf: [], validation: {}, sliders: {}, notes: {}, filter: null, charts: [], views: [], activeView: "grid", pages: {}, automations: [], tables: [], merges: [], hiddenRows: [], hiddenCols: [], groups: [], protect: [], comments: {}, ...s }; o.rows = Math.max(o.rows || 0, 1000); if (!o.notes) o.notes = {}; return o; });
   if (!out.sheets.find((s) => s.id === out.activeSheet)) out.activeSheet = out.sheets[0].id;
   return out;
 }

@@ -96,6 +96,11 @@ function tokenize(src) {
         toks.push(mkRef(null, "", rm, start, start + rm[0].length)); i += rm[0].length; continue;
       }
       const im = ID_RE.exec(rest); const id = im[0]; let j = i + id.length;
+      if (src[j] === "[") {
+        let depth = 0, q = j; for (; q < n; q++) { if (src[q] === "[") depth++; else if (src[q] === "]") { depth--; if (depth === 0) break; } }
+        if (depth !== 0) throw ERR("#ERROR!", "Missing ] in table reference");
+        toks.push({ t: "sref", table: id, spec: src.slice(j + 1, q), s: start, e: q + 1 }); i = q + 1; continue;
+      }
       if (src[j] === "!") {
         const rm2 = REF_RE.exec(src.slice(j + 1));
         if (!rm2) throw ERR("#REF!", "Bad reference after sheet name");
@@ -114,7 +119,9 @@ function tokenize(src) {
     if (ch === ")") { toks.push({ t: "rp", s: start, e: i + 1 }); i++; continue; }
     if (ch === "," || ch === ";") { toks.push({ t: "comma", s: start, e: i + 1 }); i++; continue; }
     if (ch === ":") { toks.push({ t: "colon", s: start, e: i + 1 }); i++; continue; }
-    if (ch === "{" || ch === "}") throw ERR("#ERROR!", "Array constants are not supported");
+    if (ch === "[") { let depth = 0, q = i; for (; q < n; q++) { if (src[q] === "[") depth++; else if (src[q] === "]") { depth--; if (depth === 0) break; } } if (depth !== 0) throw ERR("#ERROR!", "Missing ]"); toks.push({ t: "sref", table: "", spec: src.slice(i + 1, q), s: start, e: q + 1 }); i = q + 1; continue; }
+    if (ch === "{") { let q = i + 1; let inS = false; for (; q < n; q++) { if (src[q] === '"') inS = !inS; else if (src[q] === "}" && !inS) break; } if (q >= n) throw ERR("#ERROR!", "Missing }"); toks.push({ t: "arr", v: src.slice(i + 1, q), s: start, e: q + 1 }); i = q + 1; continue; }
+    if (ch === "}") throw ERR("#ERROR!", "Unexpected }");
     throw ERR("#ERROR!", "Unexpected character " + ch);
   }
   return toks;
@@ -139,7 +146,19 @@ function parseFormulaBody(src) {
     if (isOp("-") || isOp("+")) { const t = next(); const a = unary(); return { type: "un", op: t.v, a, s: t.s, e: a.e }; }
     return postfix();
   }
-  function postfix() { let a = primary(); while (isOp("%")) { const t = next(); a = { type: "pct", a, s: a.s, e: t.e }; } return a; }
+  function postfix() {
+    let a = primary();
+    for (;;) {
+      if (isOp("%")) { const t = next(); a = { type: "pct", a, s: a.s, e: t.e }; continue; }
+      if (peek() && peek().t === "lp" && (a.type === "call" || a.paren || a.type === "name")) {
+        next(); const args = [];
+        if (peek() && peek().t === "rp") { const rp = next(); a = { type: "invoke", fn: a, args, s: a.s, e: rp.e }; continue; }
+        for (;;) { args.push(comparison()); const sep = next(); if (!sep) fail("Missing )"); if (sep.t === "rp") { a = { type: "invoke", fn: a, args, s: a.s, e: sep.e }; break; } if (sep.t !== "comma") fail("Expected , or )"); }
+        continue;
+      }
+      return a;
+    }
+  }
   function primary() {
     const t = next(); if (!t) fail("Formula ends too early");
     switch (t.t) {
@@ -155,6 +174,12 @@ function parseFormulaBody(src) {
         return { type: "ref", sheet: t.sheet, r: t.r, c: t.c, s: t.s, e: t.e };
       }
       case "name": return { type: "name", name: t.v, s: t.s, e: t.e };
+      case "sref": return { type: "sref", table: t.table, spec: t.spec, s: t.s, e: t.e };
+      case "arr": {
+        const rows = t.v.split(";").map((row) => row.split(",").map((x) => { const y = x.trim(); if (/^".*"$/.test(y)) return y.slice(1, -1).replace(/""/g, '"'); if (/^(true|false)$/i.test(y)) return /^true$/i.test(y); const n2 = Number(y); return y === "" ? null : Number.isFinite(n2) ? n2 : y; }));
+        const w = Math.max(...rows.map((r) => r.length)); rows.forEach((r) => { while (r.length < w) r.push(null); });
+        return { type: "arrlit", v: rows, s: t.s, e: t.e };
+      }
       case "func": {
         const lp = next(); if (!lp || lp.t !== "lp") fail("Expected (");
         const args = [];
@@ -611,6 +636,50 @@ const FUNCS = {
   CHOOSE: (args) => { const i = toNum(args[0]); if (isErr(i)) return i; return i >= 1 && i < args.length ? args[Math.floor(i)] : ERR("#VALUE!", "Index out of range"); },
   SPARKLINE: (args) => { const vals = flat(args[0]).map((v) => (typeof v === "number" ? v : null)).filter((v) => v !== null); const kind = args[1] == null ? "line" : toStr(args[1]).toLowerCase(); return { spark: vals, kind: kind === "bar" || kind === "column" ? "bar" : "line" }; },
 };
+const padTo = (rows, w) => rows.map((r) => { const o = [...r]; while (o.length < w) o.push(ERR("#N/A")); return o; });
+const regexOf = (pat, ci, flags) => { try { return new RegExp(toStr(pat), (ci ? "i" : "") + (flags || "")); } catch (e) { return ERR("#VALUE!", "Invalid regular expression"); } };
+Object.assign(FUNCS, {
+  VSTACK: (args) => { const as = args.map(as2D); const w = Math.max(...as.map((a) => a[0].length)); return as.flatMap((a) => padTo(a, w)); },
+  HSTACK: (args) => { const as = args.map(as2D); const h = Math.max(...as.map((a) => a.length)); return Array.from({ length: h }, (_, i) => as.flatMap((a) => (a[i] ? a[i] : a[0].map(() => ERR("#N/A"))))); },
+  TAKE: (args) => { const T = as2D(args[0]); const r = args[1] == null ? T.length : toNum(args[1]); const c = args[2] == null ? T[0].length : toNum(args[2]); if (!r || !c) return ERR("#CALC!", "Empty result"); const rows = r > 0 ? T.slice(0, r) : T.slice(r); return rows.map((row) => (c > 0 ? row.slice(0, c) : row.slice(c))); },
+  DROP: (args) => { const T = as2D(args[0]); const r = args[1] == null ? 0 : toNum(args[1]); const c = args[2] == null ? 0 : toNum(args[2]); const rows = r >= 0 ? T.slice(r) : T.slice(0, r); const out = rows.map((row) => (c >= 0 ? row.slice(c) : row.slice(0, c))); return out.length && out[0].length ? out : ERR("#CALC!", "Empty result"); },
+  CHOOSECOLS: (args) => { const T = as2D(args[0]); const idx = args.slice(1).flatMap(flat).map(toNum); if (idx.some((i) => isErr(i) || !i || Math.abs(i) > T[0].length)) return ERR("#VALUE!", "Column index out of range"); return T.map((row) => idx.map((i) => row[i > 0 ? i - 1 : row.length + i])); },
+  CHOOSEROWS: (args) => { const T = as2D(args[0]); const idx = args.slice(1).flatMap(flat).map(toNum); if (idx.some((i) => isErr(i) || !i || Math.abs(i) > T.length)) return ERR("#VALUE!", "Row index out of range"); return idx.map((i) => T[i > 0 ? i - 1 : T.length + i]); },
+  TOCOL: (args) => { const ign = args[1] == null ? 0 : toNum(args[1]); const byCol = args[2] != null && toBool(args[2]) === true; const T = as2D(args[0]); const list = byCol ? T[0].flatMap((_, j) => T.map((r) => r[j])) : T.flat(); const keep = list.filter((v) => !((ign === 1 || ign === 3) && (v === null || v === "")) && !((ign === 2 || ign === 3) && isErr(v))); return keep.length ? keep.map((v) => [v]) : ERR("#CALC!"); },
+  TOROW: (args) => { const r = FUNCS.TOCOL(args); return isErr(r) ? r : [r.map((x) => x[0])]; },
+  WRAPROWS: (args) => { const v = flat(args[0]); const n = toNum(args[1]); if (isErr(n) || n < 1) return ERR("#VALUE!"); const pad = args[2] == null ? ERR("#N/A") : args[2]; const out = []; for (let i = 0; i < v.length; i += n) { const row = v.slice(i, i + n); while (row.length < n) row.push(pad); out.push(row); } return out; },
+  WRAPCOLS: (args) => { const r = FUNCS.WRAPROWS(args); return isErr(r) ? r : r[0].map((_, j) => r.map((row) => row[j])); },
+  TRANSPOSE: (args) => { const T = as2D(args[0]); return T[0].map((_, j) => T.map((r) => r[j])); },
+  XMATCH: (args) => { const { vec } = lookupVec(args[1]); const i = xmatch(args[0], vec, args[2] == null ? 0 : toNum(args[2]), args[3] == null ? 1 : toNum(args[3])); return i < 0 ? ERR("#N/A") : i + 1; },
+  SORTBY: (args) => { const T = as2D(args[0]).map((r, i) => ({ r, i })); const keys = []; for (let k = 1; k < args.length; k += 2) keys.push({ v: as2D(args[k]).map((r) => r[0]), d: args[k + 1] == null ? 1 : toNum(args[k + 1]) }); if (keys.some((k) => k.v.length !== T.length)) return ERR("#VALUE!", "by_array must match the array's rows"); T.sort((a, b) => { for (const k of keys) { const c = cmp(k.v[a.i], k.v[b.i]); if (c) return c * (k.d < 0 ? -1 : 1); } return 0; }); return T.map((x) => x.r); },
+  REGEXTEST: (args) => { const re = regexOf(args[1], args[2] != null && toNum(args[2]) === 1); if (isErr(re)) return re; return mapArr(args[0], (x) => re.test(toStr(x))); },
+  REGEXEXTRACT: (args) => {
+    const mode = args[2] == null ? 0 : toNum(args[2]); const re = regexOf(args[1], args[3] != null && toNum(args[3]) === 1, mode === 1 ? "g" : ""); if (isErr(re)) return re; const t = toStr(args[0]);
+    if (mode === 1) { const all = [...t.matchAll(re)].map((m) => [m[0]]); return all.length ? all : ERR("#N/A", "No match"); }
+    const m = re.exec(t); if (!m) return ERR("#N/A", "No match"); if (mode === 2) return m.length > 1 ? [m.slice(1).map((x) => x ?? "")] : ERR("#N/A", "Pattern has no groups"); return m[0];
+  },
+  REGEXREPLACE: (args) => { const occ = args[3] == null ? 0 : toNum(args[3]); const re = regexOf(args[1], args[4] != null && toNum(args[4]) === 1, "g"); if (isErr(re)) return re; const rep = toStr(args[2]); return mapArr(args[0], (x) => { let n = 0; const t = toStr(x); if (!occ) return t.replace(re, rep); const all = [...t.matchAll(re)]; const target = occ > 0 ? occ : all.length + occ + 1; return t.replace(re, (...m) => { n++; return n === target ? m[0].replace(new RegExp(re.source, re.flags.replace("g", "")), rep) : m[0]; }); }); },
+  SUBTOTAL: (args) => { const f = toNum(args[0]) % 100; const rest = args.slice(1); const map = { 1: "AVERAGE", 2: "COUNT", 3: "COUNTA", 4: "MAX", 5: "MIN", 6: "PRODUCT", 7: "STDEV", 8: "STDEV.P", 9: "SUM" }; const fn = FUNCS[map[f]]; return fn ? fn(rest) : ERR("#VALUE!", "SUBTOTAL function number must be 1-9 or 101-109"); },
+  PERCENTOF: (args) => { const a = numsOf([args[0]]), b = numsOf([args[1]]); if (isErr(a)) return a; if (isErr(b)) return b; const sb = b.reduce((x, y) => x + y, 0); return sb ? a.reduce((x, y) => x + y, 0) / sb : ERR("#DIV/0!"); },
+  QUERY: (args) => { try { return runQuery(as2D(args[0]), args[1], args[2]); } catch (e) { return isErr(e) ? e : ERR("#VALUE!", String(e.message || e)); } },
+  "FORECAST.LINEAR": (args) => { const x = toNum(args[0]); const ys = as2D(args[1]).flat(), xs = as2D(args[2]).flat(); const pts = ys.map((y, i) => [xs[i], y]).filter(([a, b]) => typeof a === "number" && typeof b === "number"); if (pts.length < 2) return ERR("#DIV/0!"); const mx = pts.reduce((s2, p) => s2 + p[0], 0) / pts.length, my = pts.reduce((s2, p) => s2 + p[1], 0) / pts.length; const sxx = pts.reduce((s2, p) => s2 + (p[0] - mx) ** 2, 0); if (!sxx) return ERR("#DIV/0!"); const b = pts.reduce((s2, p) => s2 + (p[0] - mx) * (p[1] - my), 0) / sxx; return mapArr(x, (xx) => my + b * (toNum(xx) - mx)); },
+  "FORECAST.ETS": (args) => etsCall(args, "value"),
+  "FORECAST.ETS.CONFINT": (args) => etsCall(args, "confint"),
+  "FORECAST.ETS.SEASONALITY": (args) => etsCall([null, args[0], args[1], args[2]], "season"),
+});
+function etsCall(args, kind) {
+  const ys0 = as2D(args[1]).flat(), xs0 = as2D(args[2]).flat(); const pts = ys0.map((y, i) => [toDate(xs0[i]), y]).filter(([x, y]) => typeof x === "number" && typeof y === "number").sort((a, b) => a[0] - b[0]);
+  if (pts.length < 3) return ERR("#VALUE!", "Need at least 3 points");
+  const steps = pts.slice(1).map((p, i) => p[0] - pts[i][0]).sort((a, b) => a - b); const step = steps[Math.floor(steps.length / 2)] || 1;
+  const seasonArg = kind === "confint" ? args[4] : args[3]; const season = seasonArg == null ? -1 : toNum(seasonArg) === 1 ? -1 : toNum(seasonArg);
+  const M = etsModel(pts.map((p) => p[1]), isErr(season) ? -1 : season);
+  if (kind === "season") return M.m;
+  const last = pts[pts.length - 1][0];
+  return mapArr(args[0], (t0) => { const t = toDate(t0); if (isErr(t)) return t; const h = Math.max(1, Math.round((t - last) / step)); if (kind === "value") return etsForecast(M, h); const conf = args[3] == null ? 0.95 : toNum(args[3]); const z = conf >= 0.99 ? 2.576 : conf >= 0.95 ? 1.96 : conf >= 0.9 ? 1.645 : 1.282; return z * M.sigma * Math.sqrt(h); });
+}
+FUNCS.FORECAST = FUNCS["FORECAST.LINEAR"];
+FUNCS.ROWS = (args) => as2D(args[0]).length; FUNCS.COLUMNS = (args) => as2D(args[0])[0].length;
+const ENGINE_FNS = new Set(["ROW", "COLUMN", "LET", "LAMBDA", "MAP", "REDUCE", "SCAN", "BYROW", "BYCOL", "MAKEARRAY", "GROUPBY", "PIVOTBY", "DATATABLE", "PY"]);
 FUNCS["RANK.EQ"] = FUNCS.RANK; FUNCS["STDEV.S"] = FUNCS.STDEV; FUNCS["CEILING.MATH"] = FUNCS.CEILING; FUNCS["FLOOR.MATH"] = FUNCS.FLOOR;
 const LAZY = new Set(["IF", "IFS", "IFERROR", "IFNA"]);
 const FUNC_DOCS = {
@@ -631,6 +700,15 @@ const FUNC_DOCS = {
   MAXIFS: "MAXIFS(max_range, range1, criteria1, …)", MINIFS: "MINIFS(min_range, range1, criteria1, …)", LARGE: "LARGE(array, k)", SMALL: "SMALL(array, k)", RANK: "RANK(number, ref, [ascending])", "RANK.EQ": "RANK.EQ(number, ref, [ascending])",
   STDEV: "STDEV(number1, …) — sample", "STDEV.S": "STDEV.S(number1, …)", "STDEV.P": "STDEV.P(number1, …) — population", CEILING: "CEILING(number, significance)", FLOOR: "FLOOR(number, significance)",
   HLOOKUP: "HLOOKUP(lookup, table, row_index, [approximate])", CHOOSE: "CHOOSE(index, value1, value2, …)",
+  LET: "LET(name, value, [name2, value2, …], calculation)", LAMBDA: "LAMBDA(param1, …, calculation) — save in Name Manager to reuse",
+  MAP: "MAP(array, LAMBDA(x, …))", REDUCE: "REDUCE(initial, array, LAMBDA(acc, x, …))", SCAN: "SCAN(initial, array, LAMBDA(acc, x, …))", BYROW: "BYROW(array, LAMBDA(row, …))", BYCOL: "BYCOL(array, LAMBDA(col, …))", MAKEARRAY: "MAKEARRAY(rows, cols, LAMBDA(r, c, …))",
+  GROUPBY: "GROUPBY(row_fields, values, function, [field_headers], [total_depth], [sort_order], [filter])", PIVOTBY: "PIVOTBY(row_fields, col_fields, values, function, [field_headers])",
+  VSTACK: "VSTACK(array1, array2, …)", HSTACK: "HSTACK(array1, array2, …)", TAKE: "TAKE(array, rows, [cols])", DROP: "DROP(array, rows, [cols])", CHOOSECOLS: "CHOOSECOLS(array, col1, …)", CHOOSEROWS: "CHOOSEROWS(array, row1, …)",
+  TOCOL: "TOCOL(array, [ignore], [by_col])", TOROW: "TOROW(array, [ignore], [by_col])", WRAPROWS: "WRAPROWS(vector, wrap_count, [pad])", WRAPCOLS: "WRAPCOLS(vector, wrap_count, [pad])", TRANSPOSE: "TRANSPOSE(array)", XMATCH: "XMATCH(lookup, array, [match_mode], [search_mode])", SORTBY: "SORTBY(array, by_array1, [order1], …)",
+  REGEXTEST: "REGEXTEST(text, pattern, [case_insensitive])", REGEXEXTRACT: "REGEXEXTRACT(text, pattern, [0 first|1 all|2 groups], [case_insensitive])", REGEXREPLACE: "REGEXREPLACE(text, pattern, replacement, [occurrence], [case_insensitive])",
+  SUBTOTAL: "SUBTOTAL(function_num, ref1, …) — 9 SUM, 1 AVERAGE, 2 COUNT, 4 MAX, 5 MIN", PERCENTOF: "PERCENTOF(subset, all)", QUERY: "QUERY(data, \"select C, sum(K) where L = 'Active' group by C order by sum(K) desc\", [headers])",
+  ROWS: "ROWS(array)", COLUMNS: "COLUMNS(array)", ROW: "ROW([ref])", COLUMN: "COLUMN([ref])", "FORECAST.LINEAR": "FORECAST.LINEAR(x, known_y, known_x)", FORECAST: "FORECAST(x, known_y, known_x)", "FORECAST.ETS": "FORECAST.ETS(target_date, values, timeline, [seasonality])", "FORECAST.ETS.CONFINT": "FORECAST.ETS.CONFINT(target_date, values, timeline, [confidence], [seasonality])", "FORECAST.ETS.SEASONALITY": "FORECAST.ETS.SEASONALITY(values, timeline)",
+  DATATABLE: "DATATABLE(result_cell, input_cell, values, [input_cell2, values2]) — what-if table, spills", PY: "PY(\"python code\") — use xl(\"A1:B9\") for data; pandas available",
   SPARKLINE: "SPARKLINE(range, [\"line\"|\"bar\"]) — in-cell mini chart", PRODUCT: "PRODUCT(number1, …)", SUMPRODUCT: "SUMPRODUCT(array1, [array2], …)", COUNTBLANK: "COUNTBLANK(range)",
 };
 const FUNC_NAMES = Object.keys(FUNC_DOCS).sort();
@@ -639,12 +717,70 @@ const FUNC_NAMES = Object.keys(FUNC_DOCS).sort();
 const LIT_CACHE = new Map();
 const litValue = (raw) => { if (typeof raw !== "string") return parseLiteral(raw); let v = LIT_CACHE.get(raw); if (v === undefined) { v = parseLiteral(raw); if (LIT_CACHE.size > 300000) LIT_CACHE.clear(); LIT_CACHE.set(raw, v === undefined ? null : v); } return v; };
 const keyOf = (sid, r, c) => sid + "!" + r + "," + c;
-const SPILL_RE = /\b(UNIQUE|SORT|FILTER|TEXTSPLIT|SEQUENCE)\s*\(/i;
+const SPILL_RE = /\b(UNIQUE|SORT|SORTBY|FILTER|TEXTSPLIT|SEQUENCE|GROUPBY|PIVOTBY|VSTACK|HSTACK|TAKE|DROP|CHOOSECOLS|CHOOSEROWS|TOCOL|TOROW|WRAPROWS|WRAPCOLS|MAP|SCAN|BYROW|BYCOL|MAKEARRAY|QUERY|DATATABLE|PY|REGEXEXTRACT|LET|TRANSPOSE)\s*\(|\[|\{/i;
+const isLambda = (v) => v && typeof v === "object" && (v.lambda || v.fnref);
+let DT_DEPTH = 0;
+/* Python bridge: filled in by the app (Pyodide). get(key) -> {state, value|msg} */
+const PYBRIDGE = { get: () => null, request: () => {} };
+/* Holt-Winters (additive) for FORECAST.ETS, cached by series */
+const ETS_CACHE = new Map();
+function etsModel(ys, season) {
+  const key = season + "|" + ys.join(","); const hit = ETS_CACHE.get(key); if (hit) return hit;
+  const n = ys.length; let m = season;
+  if (m === -1) { // auto-detect seasonality from autocorrelation of differenced series
+    const d = ys.slice(1).map((y, i) => y - ys[i]); const mean = d.reduce((a, b) => a + b, 0) / (d.length || 1); const v = d.reduce((a, b) => a + (b - mean) ** 2, 0) || 1;
+    let best = 0, bestAc = 0.3; for (let lag = 2; lag <= Math.min(Math.floor(n / 2), 366); lag++) { let s2 = 0; for (let i = lag; i < d.length; i++) s2 += (d[i] - mean) * (d[i - lag] - mean); const ac = s2 / v; if (ac > bestAc) { bestAc = ac; best = lag; } }
+    m = best;
+  }
+  if (m < 2 || n < 2 * m) m = 0;
+  let bestM = null; const grid = [0.1, 0.2, 0.35, 0.5, 0.7, 0.9]; const bgrid = [0.01, 0.05, 0.15, 0.3]; const ggrid = m ? [0.05, 0.15, 0.3, 0.5] : [0];
+  for (const a of grid) for (const b of bgrid) for (const g of ggrid) {
+    let L = m ? ys.slice(0, m).reduce((x, y) => x + y, 0) / m : ys[0]; let T = m && n >= 2 * m ? (ys.slice(m, 2 * m).reduce((x, y) => x + y, 0) - ys.slice(0, m).reduce((x, y) => x + y, 0)) / (m * m) : n > 1 ? ys[1] - ys[0] : 0;
+    const S = m ? ys.slice(0, m).map((y) => y - L) : []; let sse = 0; let cnt = 0;
+    for (let t = m ? m : 1; t < n; t++) { const sI = m ? S[t % m] : 0; const f = L + T + sI; const e = ys[t] - f; sse += e * e; cnt++; const Lp = L; L = a * (ys[t] - sI) + (1 - a) * (L + T); T = b * (L - Lp) + (1 - b) * T; if (m) S[t % m] = g * (ys[t] - L) + (1 - g) * sI; }
+    if (!bestM || sse < bestM.sse) bestM = { a, b, g, L, T, S: [...S], sse, m, n, sigma: Math.sqrt(sse / Math.max(1, cnt)) };
+  }
+  if (ETS_CACHE.size > 200) ETS_CACHE.clear(); ETS_CACHE.set(key, bestM); return bestM;
+}
+const etsForecast = (M, h) => M.L + h * M.T + (M.m ? M.S[(M.n - 1 + h) % M.m] : 0);
+/* QUERY: select / where / group by / order by / limit over a 2D array */
+function runQuery(data, q, headersArg) {
+  if (!data.length) return ERR("#N/A");
+  const hasHead = headersArg != null ? toNum(headersArg) > 0 : data[0].every((v) => typeof v === "string") && data.length > 1 && data[1].some((v) => typeof v === "number");
+  const head = hasHead ? data[0].map((h, i) => toStr(h) || colName(i)) : data[0].map((_, i) => colName(i)); const rows = hasHead ? data.slice(1) : data;
+  const colOf = (tok) => { const t = tok.trim().replace(/^`|`$/g, ""); const L = /^[A-Za-z]{1,2}$/.test(t) ? colIndex(t) : -1; if (L >= 0 && L < head.length) return L; const hi = head.findIndex((h) => h.toLowerCase() === t.toLowerCase()); if (hi >= 0) return hi; const cm = /^Col(\d+)$/i.exec(t); if (cm) return +cm[1] - 1; throw ERR("#VALUE!", "Unknown column " + t); };
+  const src = String(q); const kw = /\b(select|where|group\s+by|pivot|order\s+by|limit|offset|label)\b/gi; const parts = {}; let m2; const marks = [];
+  while ((m2 = kw.exec(src))) { const inStr = (src.slice(0, m2.index).match(/'/g) || []).length % 2 === 1; if (!inStr) marks.push({ k: m2[1].toLowerCase().replace(/\s+/g, " "), i: m2.index, e: kw.lastIndex }); }
+  marks.forEach((mk, i) => { parts[mk.k] = src.slice(mk.e, i + 1 < marks.length ? marks[i + 1].i : src.length).trim(); });
+  let out = rows;
+  if (parts.where) {
+    const ors = parts.where.split(/\s+or\s+/i).map((o) => o.split(/\s+and\s+/i));
+    const test = (row, cond) => { const mm = /^\s*(.+?)\s*(>=|<=|!=|<>|=|>|<|contains|starts with|ends with|is not null|is null)\s*(.*)$/i.exec(cond); if (!mm) throw ERR("#VALUE!", "Bad condition " + cond); const v = row[colOf(mm[1])]; const op = mm[2].toLowerCase(); let rhs = mm[3].trim(); if (op === "is null") return v === null || v === ""; if (op === "is not null") return !(v === null || v === ""); rhs = /^'.*'$/.test(rhs) || /^".*"$/.test(rhs) ? rhs.slice(1, -1) : parseLiteral(rhs); const sv = toStr(v).toLowerCase(), sr = toStr(rhs).toLowerCase(); if (op === "contains") return sv.includes(sr); if (op === "starts with") return sv.startsWith(sr); if (op === "ends with") return sv.endsWith(sr); const c2 = cmp(v, rhs); return op === "=" ? c2 === 0 : op === "!=" || op === "<>" ? c2 !== 0 : op === ">" ? c2 > 0 : op === "<" ? c2 < 0 : op === ">=" ? c2 >= 0 : c2 <= 0; };
+    out = out.filter((row) => ors.some((ands) => ands.every((c2) => test(row, c2))));
+  }
+  const sel = (parts.select || "*").trim();
+  const items = sel === "*" ? head.map((_, i) => ({ c: i })) : sel.split(",").map((x) => { const am = /^\s*(sum|avg|count|min|max)\s*\(\s*(.+?)\s*\)\s*$/i.exec(x); return am ? { agg: am[1].toLowerCase(), c: colOf(am[2]) } : { c: colOf(x) }; });
+  let result; let labels = items.map((it) => (it.agg ? it.agg + " " + head[it.c] : head[it.c]));
+  const aggF = (agg, list) => { const nums = list.filter((v) => typeof v === "number"); if (agg === "count") return list.filter((v) => v !== null && v !== "").length; if (!nums.length) return null; if (agg === "sum") return nums.reduce((a, b) => a + b, 0); if (agg === "avg") return nums.reduce((a, b) => a + b, 0) / nums.length; if (agg === "min") return Math.min(...nums); return Math.max(...nums); };
+  if (parts["group by"] || items.some((it) => it.agg)) {
+    const gcols = parts["group by"] ? parts["group by"].split(",").map(colOf) : []; const groups = new Map();
+    for (const row of out) { const k = gcols.map((g) => toStr(row[g])).join("\u0001"); if (!groups.has(k)) groups.set(k, []); groups.get(k).push(row); }
+    result = [...groups.values()].map((grp) => items.map((it) => (it.agg ? aggF(it.agg, grp.map((r) => r[it.c])) : grp[0][it.c])));
+  } else result = out.map((row) => items.map((it) => row[it.c]));
+  if (parts["order by"]) { const keys = parts["order by"].split(",").map((x) => { const mm = /^(.+?)(\s+(asc|desc))?$/i.exec(x.trim()); const t = mm[1].trim(); const am = /^(sum|avg|count|min|max)\s*\((.+)\)$/i.exec(t); const idx = am ? items.findIndex((it) => it.agg === am[1].toLowerCase() && it.c === colOf(am[2])) : items.findIndex((it) => !it.agg && it.c === colOf(t)); return { idx, dir: mm[3] && mm[3].toLowerCase() === "desc" ? -1 : 1 }; }).filter((k) => k.idx >= 0); result.sort((a, b) => { for (const k of keys) { const c2 = cmp(a[k.idx], b[k.idx]); if (c2) return c2 * k.dir; } return 0; }); }
+  if (parts.offset) result = result.slice(parseInt(parts.offset, 10) || 0);
+  if (parts.limit) result = result.slice(0, parseInt(parts.limit, 10) || 0);
+  if (parts.label) { for (const l of parts.label.split(",")) { const mm = /^\s*(.+?)\s+'(.*)'\s*$/.exec(l); if (!mm) continue; const t = mm[1].trim(); const am = /^(sum|avg|count|min|max)\s*\((.+)\)$/i.exec(t); const idx = am ? items.findIndex((it) => it.agg === am[1].toLowerCase() && it.c === colOf(am[2])) : items.findIndex((it) => !it.agg && it.c === colOf(t)); if (idx >= 0) labels[idx] = mm[2]; } }
+  return [labels, ...result.map((r) => r.map((v) => (v === undefined ? null : v)))];
+}
 
 function createEngine(wb, overrides) {
   const byId = new Map(); const byName = new Map();
   for (const sh of wb.sheets) { byId.set(sh.id, sh); byName.set(sh.name.toLowerCase(), sh); }
   const names = wb.names || {};
+  const tables = new Map();
+  for (const sh of wb.sheets) for (const t of sh.tables || []) { const g = parseRangeA1(t.range); if (g) tables.set(t.name.toLowerCase(), { ...t, sh, g }); }
+  const tableAt = (sid, r, c) => { for (const t of tables.values()) if (t.sh.id === sid && r >= t.g.r1 && r <= t.g.r2 && c >= t.g.c1 && c <= t.g.c2) return t; return null; };
   const memo = new Map(); const stack = new Set(); const spill = new Map(); const anchors = new Map();
   const ensured = new Set(); const candidates = new Map();
   const cycles = new Set();
@@ -694,7 +830,8 @@ function createEngine(wb, overrides) {
     try {
       const ast = parseCached(raw.slice(1));
       if (ast.type === "perr") v = ast.err;
-      else v = evalNode(ast, { sid: sh.id });
+      else v = evalNode(ast, { sid: sh.id, r, c });
+      if (isLambda(v)) v = ERR("#CALC!", "A function can't be shown in a cell. Call it, e.g. =MyFunc(A1)");
     } catch (e) { v = isErr(e) ? e : ERR("#VALUE!", String(e && e.message || e)); }
     stack.delete(k);
     if (cycles.has(k) && !isErr(v)) v = ERR("#CIRCULAR!", "Circular reference");
@@ -726,10 +863,15 @@ function createEngine(wb, overrides) {
     for (let r = r1; r <= r2; r++) { const row = []; for (let c = c1; c <= c2; c++) { const v = getValue(sh, r, c); row.push(isSpark(v) ? null : v); } out.push(row); }
     return out;
   }
+  const nameStack = new Set();
   function resolveName(name, ctx) {
-    const key = Object.keys(names).find((n) => n.toLowerCase() === name.toLowerCase());
-    if (!key) return ERR("#NAME?", "Unknown name " + name);
-    const def = names[key]; const sh = byId.get(def.sheet); if (!sh) return ERR("#REF!");
+    const lname = name.toLowerCase();
+    if (ctx.scope && ctx.scope.has(lname)) return ctx.scope.get(lname);
+    const key = Object.keys(names).find((n) => n.toLowerCase() === lname);
+    if (!key) { const up = name.toUpperCase(); if (FUNCS[up] || ENGINE_FNS.has(up)) return { fnref: up }; return ERR("#NAME?", "Unknown name " + name); }
+    const def = names[key];
+    if (def.formula) { if (nameStack.has(lname)) return ERR("#CIRCULAR!"); nameStack.add(lname); try { const ast = parseCached(String(def.formula).replace(/^=/, "")); return ast.type === "perr" ? ast.err : evalNode(ast, { sid: ctx.sid, r: ctx.r, c: ctx.c }); } finally { nameStack.delete(lname); } }
+    const sh = byId.get(def.sheet); if (!sh) return ERR("#REF!");
     const g = parseRangeA1(def.ref); if (!g) return ERR("#REF!");
     if (g.r1 === g.r2 && g.c1 === g.c2) return getValue(sh, g.r1, g.c1);
     return rangeValues(sh, g.r1, g.c1, g.r2, g.c2);
@@ -741,6 +883,10 @@ function createEngine(wb, overrides) {
       case "ref": { const sh = sheetFor(node.sheet, ctx.sid); if (!sh) return ERR("#REF!", "Sheet not found"); return getValue(sh, node.r, node.c); }
       case "range": { const sh = sheetFor(node.sheet, ctx.sid); if (!sh) return ERR("#REF!", "Sheet not found"); if ((node.r2 - node.r1 + 1) * (node.c2 - node.c1 + 1) > 200000) return ERR("#VALUE!", "Range too large"); return rangeValues(sh, node.r1, node.c1, node.r2, node.c2); }
       case "name": return resolveName(node.name, ctx);
+      case "sref": return resolveSref(node, ctx);
+      case "arrlit": return node.v;
+      case "val": return node.v;
+      case "invoke": { const fv = evalNode(node.fn, ctx); if (!isLambda(fv)) return isErr(fv) ? fv : ERR("#VALUE!", "Not a function"); return applyFn(fv, node.args.map((a) => evalNode(a, ctx)), ctx); }
       case "un": { const a = evalNode(node.a, ctx); return mapArr(a, (x) => { const n = toNum(x); return isErr(n) ? n : node.op === "-" ? -n : n; }); }
       case "pct": { const a = evalNode(node.a, ctx); return mapArr(a, (x) => { const n = toNum(x); return isErr(n) ? n : n / 100; }); }
       case "bin": { const l = evalNode(node.l, ctx); const r = evalNode(node.r, ctx); return broadcast(l, r, (a, b) => binScalar(node.op, a, b)); }
@@ -748,8 +894,118 @@ function createEngine(wb, overrides) {
       default: return ERR("#VALUE!");
     }
   }
+  function resolveSref(node, ctx) {
+    let t = node.table ? tables.get(node.table.toLowerCase()) : tableAt(ctx.sid, ctx.r ?? -1, ctx.c ?? -1);
+    if (!t) return ERR("#REF!", node.table ? "No table named " + node.table : "Not inside a table");
+    const { g, sh } = t; const hdr = []; for (let c = g.c1; c <= g.c2; c++) hdr.push(toStr(getValue(sh, g.r1, c)).trim().toLowerCase());
+    const dataR1 = g.r1 + 1, dataR2 = g.r2 - (t.totals ? 1 : 0);
+    let spec = node.spec.trim(); let rows = [dataR1, dataR2]; let cols = [g.c1, g.c2]; let thisRow = false;
+    const parts = spec.startsWith("[") ? spec.split(/\]\s*,\s*\[|\]\s*:\s*\[/).map((x) => x.replace(/^\[|\]$/g, "")) : [spec];
+    const colSpan = /\]\s*:\s*\[/.test(spec);
+    const colsFound = [];
+    for (let part of parts) {
+      part = part.trim(); if (!part) continue;
+      if (part.startsWith("@")) { thisRow = true; part = part.slice(1).replace(/^\[|\]$/g, "").trim(); if (!part) continue; }
+      const sp = part.toLowerCase();
+      if (sp === "#all") rows = [g.r1, g.r2]; else if (sp === "#data") rows = [dataR1, dataR2]; else if (sp === "#headers") rows = [g.r1, g.r1]; else if (sp === "#totals") { if (!t.totals) return ERR("#REF!", "Table has no total row"); rows = [g.r2, g.r2]; } else if (sp === "#this row") thisRow = true;
+      else { const ci = hdr.indexOf(part.replace(/'(.)/g, "$1").toLowerCase()); if (ci < 0) return ERR("#REF!", "No column [" + part + "] in " + t.name); colsFound.push(g.c1 + ci); }
+    }
+    if (colsFound.length) cols = colSpan && colsFound.length === 2 ? [Math.min(...colsFound), Math.max(...colsFound)] : [colsFound[0], colsFound[colsFound.length - 1]];
+    if (thisRow) { const r = ctx.r; if (r === undefined || r < dataR1 || r > g.r2) return ERR("#VALUE!", "@ needs a formula inside the table's rows"); rows = [r, r]; }
+    if (rows[0] === rows[1] && cols[0] === cols[1]) return getValue(sh, rows[0], cols[0]);
+    if (rows[1] < rows[0]) return [[null]];
+    return rangeValues(sh, rows[0], cols[0], rows[1], cols[1]);
+  }
+  function applyFn(fv, args, ctx) {
+    if (fv.fnref) { const f = FUNCS[fv.fnref]; if (f) { for (const v of args) if (isErr(v)) return v; return f(args, ctx); } return callFn({ type: "call", name: fv.fnref, args: args.map((v) => ({ type: "val", v })) }, ctx); }
+    if (args.length > fv.params.length) return ERR("#VALUE!", "Too many arguments");
+    const scope = new Map(fv.scope); fv.params.forEach((p, i) => scope.set(p, args[i] === undefined ? null : args[i]));
+    return evalNode(fv.body, { ...ctx, scope });
+  }
+  const colsOf = (a) => { const A2 = as2D(a); return A2[0].map((_, j) => A2.map((r) => r[j])); };
+  function aggregate(fv, list, ctx) { const v = applyFn(fv, [list.map((x) => [x])], ctx); return isArr(v) ? v[0][0] : v; }
+  function groupBy(rowF, vals, fv, fh, totalDepth, sortOrder, filt, ctx) {
+    const R = as2D(rowF), V = as2D(vals); if (R.length !== V.length) return ERR("#VALUE!", "row_fields and values must have the same number of rows");
+    let start = 0; const auto = fh == null; const fhv = auto ? (V.length > 1 && V[0].some((x) => typeof x === "string") && V[1].some((x) => typeof x === "number") ? 3 : 0) : toNum(fh);
+    if (fhv === 1 || fhv === 3) start = 1;
+    const keep = filt ? as2D(filt).map((r) => toBool(r[0]) === true) : null;
+    const groups = new Map();
+    for (let i = start; i < R.length; i++) { if (keep && !keep[i]) continue; const key = R[i].map(toStr).join("\u0001"); if (!groups.has(key)) groups.set(key, { keys: R[i], rows: [] }); groups.get(key).rows.push(V[i]); }
+    let out = [...groups.values()].map((g) => [...g.keys, ...V[0].map((_, j) => aggregate(fv, g.rows.map((r) => r[j]), ctx))]);
+    const nk = R[0].length; const so = sortOrder == null ? 1 : toNum(sortOrder); const idx = Math.abs(so) - 1;
+    if (idx >= 0) out.sort((a, b) => cmp(a[idx], b[idx]) * (so < 0 ? -1 : 1));
+    const td = totalDepth == null ? 1 : toNum(totalDepth);
+    if (td !== 0) { const all = []; for (const g of groups.values()) all.push(...g.rows); const tot = [..."x".repeat(nk)].map((_, i) => (i === 0 ? "Total" : "")).concat(V[0].map((_, j) => aggregate(fv, all.map((r) => r[j]), ctx))); out.push(tot); }
+    if (fhv === 3 || fhv === 2) out.unshift([...R[0].map((h, i) => (fhv === 3 ? h : "Row Field " + (i + 1))), ...V[0].map((h, j) => (fhv === 3 ? h : "Value " + (j + 1)))]);
+    return out.length ? out : ERR("#N/A");
+  }
+  function pivotBy(rowF, colF, vals, fv, ctx, fh) {
+    const R = as2D(rowF), C = as2D(colF), V = as2D(vals); if (R.length !== V.length || C.length !== V.length) return ERR("#VALUE!", "Fields and values must have the same number of rows");
+    const auto = fh == null; const fhv = auto ? (V.length > 1 && typeof V[0][0] === "string" && typeof V[1][0] === "number" ? 3 : 0) : toNum(fh); const start = fhv === 1 || fhv === 3 ? 1 : 0;
+    const rk = [], ck = [], cells = new Map(); const rs = new Set(), cs = new Set();
+    for (let i = start; i < V.length; i++) { const a = toStr(R[i][0]), b = toStr(C[i][0]); if (!rs.has(a)) { rs.add(a); rk.push(R[i][0]); } if (!cs.has(b)) { cs.add(b); ck.push(C[i][0]); } const k = a + "\u0001" + b; if (!cells.has(k)) cells.set(k, []); cells.get(k).push(V[i][0]); }
+    rk.sort(cmp); ck.sort(cmp);
+    const out = [[fhv === 3 ? R[0][0] : "", ...ck, "Total"]];
+    for (const a of rk) { const row = [a]; const all = []; for (const b of ck) { const l = cells.get(toStr(a) + "\u0001" + toStr(b)); row.push(l ? aggregate(fv, l, ctx) : null); if (l) all.push(...l); } row.push(aggregate(fv, all, ctx)); out.push(row); }
+    const totRow = ["Total"]; const every = []; for (const b of ck) { const l = []; for (const a of rk) { const x = cells.get(toStr(a) + "\u0001" + toStr(b)); if (x) l.push(...x); } every.push(...l); totRow.push(aggregate(fv, l, ctx)); } totRow.push(aggregate(fv, every, ctx)); out.push(totRow);
+    return out;
+  }
+  function engineFn(name, node, ctx) {
+    const a = node.args; const ev = (i) => (a[i] === undefined || a[i].type === "empty" ? null : evalNode(a[i], ctx));
+    switch (name) {
+      case "ROW": case "COLUMN": { const x = a[0]; if (!x || x.type === "empty") return name === "ROW" ? (ctx.r ?? 0) + 1 : (ctx.c ?? 0) + 1; if (x.type === "ref") return name === "ROW" ? x.r + 1 : x.c + 1; if (x.type === "range") return name === "ROW" ? Array.from({ length: x.r2 - x.r1 + 1 }, (_, i) => [x.r1 + i + 1]) : [Array.from({ length: x.c2 - x.c1 + 1 }, (_, i) => x.c1 + i + 1)]; return ERR("#VALUE!"); }
+      case "LET": {
+        if (a.length < 3 || a.length % 2 === 0) return ERR("#VALUE!", "LET needs name, value pairs and a final calculation");
+        const scope = new Map(ctx.scope || []); const c2 = { ...ctx, scope };
+        for (let i = 0; i + 1 < a.length; i += 2) { if (a[i].type !== "name") return ERR("#VALUE!", "LET names must be plain names"); scope.set(a[i].name.toLowerCase(), evalNode(a[i + 1], c2)); }
+        return evalNode(a[a.length - 1], c2);
+      }
+      case "LAMBDA": {
+        if (!a.length) return ERR("#VALUE!", "LAMBDA needs a calculation");
+        const params = a.slice(0, -1).map((x) => (x.type === "name" ? x.name.toLowerCase() : null)); if (params.includes(null)) return ERR("#VALUE!", "LAMBDA parameters must be names");
+        return { lambda: true, params, body: a[a.length - 1], scope: new Map(ctx.scope || []) };
+      }
+      case "MAP": { const fv = ev(a.length - 1); if (!isLambda(fv)) return ERR("#VALUE!", "MAP needs a LAMBDA"); const arrs = a.slice(0, -1).map((_, i) => as2D(ev(i))); return arrs[0].map((row, i) => row.map((_, j) => { const v = applyFn(fv, arrs.map((x) => (x[i] ? x[i][j] : null)), ctx); return isArr(v) ? v[0][0] : v; })); }
+      case "REDUCE": { const fv = ev(2); if (!isLambda(fv)) return ERR("#VALUE!", "REDUCE needs a LAMBDA"); let acc = ev(0); for (const v of as2D(ev(1)).flat()) acc = applyFn(fv, [acc, v], ctx); return acc; }
+      case "SCAN": { const fv = ev(2); if (!isLambda(fv)) return ERR("#VALUE!", "SCAN needs a LAMBDA"); let acc = ev(0); return as2D(ev(1)).map((row) => row.map((v) => { acc = applyFn(fv, [acc, v], ctx); return isArr(acc) ? acc[0][0] : acc; })); }
+      case "BYROW": { const fv = ev(1); if (!isLambda(fv)) return ERR("#VALUE!", "BYROW needs a LAMBDA"); return as2D(ev(0)).map((row) => { const v = applyFn(fv, [[row]], ctx); return [isArr(v) ? v[0][0] : v]; }); }
+      case "BYCOL": { const fv = ev(1); if (!isLambda(fv)) return ERR("#VALUE!", "BYCOL needs a LAMBDA"); return [colsOf(ev(0)).map((col) => { const v = applyFn(fv, [col.map((x) => [x])], ctx); return isArr(v) ? v[0][0] : v; })]; }
+      case "MAKEARRAY": { const r = toNum(ev(0)), c = toNum(ev(1)), fv = ev(2); if (isErr(r)) return r; if (isErr(c)) return c; if (!isLambda(fv)) return ERR("#VALUE!", "MAKEARRAY needs a LAMBDA"); if (r * c > 100000 || r < 1 || c < 1) return ERR("#VALUE!"); return Array.from({ length: r }, (_, i) => Array.from({ length: c }, (_, j) => { const v = applyFn(fv, [i + 1, j + 1], ctx); return isArr(v) ? v[0][0] : v; })); }
+      case "GROUPBY": { const fv = ev(2); if (!isLambda(fv)) return ERR("#VALUE!", "GROUPBY needs a function such as SUM"); return groupBy(ev(0), ev(1), fv, ev(3), ev(4), ev(5), ev(6), ctx); }
+      case "PIVOTBY": { const fv = ev(3); if (!isLambda(fv)) return ERR("#VALUE!", "PIVOTBY needs a function such as SUM"); return pivotBy(ev(0), ev(1), ev(2), fv, ctx, ev(4)); }
+      case "DATATABLE": {
+        if (DT_DEPTH > 0) return ERR("#CIRCULAR!", "Data tables can't nest");
+        const target = a[0]; const in1 = a[1]; if (!target || target.type !== "ref" || !in1 || in1.type !== "ref") return ERR("#VALUE!", "DATATABLE(result_cell, input_cell, values, [input_cell2, values2])");
+        const tSh = sheetFor(target.sheet, ctx.sid), i1Sh = sheetFor(in1.sheet, ctx.sid); if (!tSh || !i1Sh) return ERR("#REF!");
+        const vals1 = as2D(ev(2)).flat().filter((x) => x !== null && x !== ""); const in2 = a[3]; const vals2 = in2 ? as2D(ev(4)).flat().filter((x) => x !== null && x !== "") : null;
+        if (vals1.length * (vals2 ? vals2.length : 1) > 2500) return ERR("#VALUE!", "Data table too large (max 2,500 results)");
+        const k1 = keyOf(i1Sh.id, in1.r, in1.c); const i2Sh = in2 ? sheetFor(in2.sheet, ctx.sid) : null; const k2 = in2 ? keyOf(i2Sh.id, in2.r, in2.c) : null;
+        const run = (x, y) => { const ov = new Map(overrides || []); ov.set(k1, String(x)); if (k2) ov.set(k2, String(y)); DT_DEPTH++; try { const v = createEngine(wb, ov).sheetValue(tSh.id, target.r, target.c); return isArr(v) ? v[0][0] : v; } finally { DT_DEPTH--; } };
+        if (!vals2) return vals1.map((x) => [x, run(x)]);
+        return [["", ...vals2], ...vals1.map((x) => [x, ...vals2.map((y) => run(x, y))])];
+      }
+      case "PY": {
+        const code = toStr(ev(0)); const refs = [...code.matchAll(/xl\(\s*["']([^"']+)["']/g)].map((m) => m[1]);
+        const inputs = {}; for (const ref of refs) { const ast = parseCached(ref); const v = ast.type === "perr" ? ast.err : evalNode(ast, ctx); if (isErr(v)) return v; inputs[ref] = as2D(v).map((row) => row.map((x) => (isSpark(x) ? null : x))); }
+        const key = code + "\u0001" + JSON.stringify(inputs); const st = PYBRIDGE.get(key);
+        if (!st) { PYBRIDGE.request(key, code, inputs); return ERR("#BUSY!", "Python is running"); }
+        if (st.state === "running") return ERR("#BUSY!", "Python is running");
+        if (st.state === "error") return ERR("#PYTHON!", st.msg);
+        return st.value;
+      }
+      default: return ERR("#NAME?");
+    }
+  }
   function callFn(node, ctx) {
     const name = node.name;
+    if (ENGINE_FNS.has(name)) return engineFn(name, node, ctx);
+    if (!FUNCS[name] && !LAZY.has(name)) {
+      const lname = name.toLowerCase();
+      let fv = ctx.scope && ctx.scope.get(lname);
+      if (!fv) { const key = Object.keys(names).find((n) => n.toLowerCase() === lname); if (key && names[key].formula) fv = resolveName(key, ctx); }
+      if (isLambda(fv)) return applyFn(fv, node.args.map((x) => (x.type === "empty" ? null : evalNode(x, ctx))), ctx);
+      if (isErr(fv)) return fv;
+    }
     if (LAZY.has(name)) {
       const a = node.args;
       if (name === "IF") {
@@ -813,6 +1069,8 @@ function collectRefs(ast, out) {
     case "ref": out.push({ sheet: ast.sheet, r1: ast.r, c1: ast.c, r2: ast.r, c2: ast.c }); break;
     case "range": out.push({ sheet: ast.sheet, r1: ast.r1, c1: ast.c1, r2: ast.r2, c2: ast.c2 }); break;
     case "name": out.push({ name: ast.name }); break;
+    case "sref": out.push({ sref: ast }); break;
+    case "invoke": collectRefs(ast.fn, out); ast.args.forEach((a) => collectRefs(a, out)); break;
     case "bin": collectRefs(ast.l, out); collectRefs(ast.r, out); break;
     case "un": case "pct": collectRefs(ast.a, out); break;
     case "call": ast.args.forEach((a) => collectRefs(a, out)); break;
@@ -827,9 +1085,12 @@ function resolvedRefs(wb, sid, raw) {
   const byName = new Map(wb.sheets.map((s) => [s.name.toLowerCase(), s.id]));
   const out = [];
   for (const ref of collectRefs(ast, [])) {
-    if (ref.name) {
+    if (ref.sref) {
+      let hit = null; for (const sh of wb.sheets) for (const t of sh.tables || []) { if (ref.sref.table ? t.name.toLowerCase() === ref.sref.table.toLowerCase() : sh.id === sid) { const g = parseRangeA1(t.range); if (g) hit = { sid: sh.id, ...g, viaName: t.name }; } }
+      if (hit) out.push(hit);
+    } else if (ref.name) {
       const key = Object.keys(wb.names || {}).find((n) => n.toLowerCase() === ref.name.toLowerCase());
-      if (key) { const d = wb.names[key]; const g = parseRangeA1(d.ref); if (g) out.push({ sid: d.sheet, ...g, viaName: key }); }
+      if (key && wb.names[key].ref) { const d = wb.names[key]; const g = parseRangeA1(d.ref); if (g) out.push({ sid: d.sheet, ...g, viaName: key }); }
     } else {
       const s = ref.sheet ? byName.get(ref.sheet.toLowerCase()) : sid;
       if (s) out.push({ sid: s, r1: ref.r1, c1: ref.c1, r2: ref.r2, c2: ref.c2 });
@@ -904,6 +1165,18 @@ function formatValue(v, fmt, dec) {
     }
   }
   return String(v);
+}
+/* Custom number formats: "pos;neg;zero;text" with [Red]/[Green]/[Blue] colours */
+function formatCustom(v, code) {
+  if (v === null || v === undefined) return { t: "" };
+  if (isErr(v)) return { t: v.err }; if (typeof v === "boolean") return { t: v ? "TRUE" : "FALSE" };
+  const secs = []; let cur = ""; let q = false; for (const ch of String(code)) { if (ch === '"') q = !q; if (ch === ";" && !q) { secs.push(cur); cur = ""; } else cur += ch; } secs.push(cur);
+  let sec; let num = v;
+  if (typeof v !== "number") { const tsec = secs[3]; if (!tsec) return { t: String(v) }; sec = tsec; const cm = /\[(Red|Green|Blue|Black|Magenta|Cyan|Yellow|White)\]/i.exec(sec); return { t: sec.replace(/\[[^\]]*\]/g, "").replace(/"/g, "").replace("@", String(v)), color: cm ? cm[1].toLowerCase() : null }; }
+  if (v < 0 && secs[1] !== undefined) { sec = secs[1]; num = Math.abs(v); } else if (v === 0 && secs[2] !== undefined) sec = secs[2]; else sec = secs[0];
+  const cm = /\[(Red|Green|Blue|Black|Magenta|Cyan|Yellow|White)\]/i.exec(sec); const body = sec.replace(/\[[^\]]*\]/g, "");
+  let t; if (!/[0#?dmyhs]/i.test(body.replace(/"[^"]*"/g, ""))) t = body.replace(/"/g, ""); else { t = textFormat(num, body); if (isErr(t)) t = String(v); }
+  return { t: String(t), color: cm ? cm[1].toLowerCase() : null };
 }
 const plainNumber = (v) => (typeof v === "number" ? String(+v.toPrecision(12)) : toStr(v));
 

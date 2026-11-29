@@ -45,19 +45,19 @@ function labelFor(wb, engine, sid, r, c) {
 }
 
 /* ---------- command palette ---------- */
-function CommandPalette({ onClose, onRun, customWords, setCustomWords, initialQuery }) {
+function CommandPalette({ onClose, onRun, customWords, setCustomWords, initialQuery, extraActions }) {
   const [q, setQ] = useState(initialQuery || ""); const [idx, setIdx] = useState(0);
   const [adding, setAdding] = useState(false); const [word, setWord] = useState(""); const [target, setTarget] = useState("fn:SUM");
   const inputRef = useRef(null);
   useEffect(() => { setQ(initialQuery || ""); }, [initialQuery]);
   React.useLayoutEffect(() => { if (!adding && inputRef.current) inputRef.current.focus(); }, [adding]);
-  const results = useMemo(() => searchActions(q, customWords), [q, customWords]);
+  const results = useMemo(() => searchActions(q, customWords, extraActions), [q, customWords, extraActions]);
   useEffect(() => setIdx(0), [q]);
   const run = (a) => { onClose(); setTimeout(() => onRun(a.id), 0); };
   const key = (e) => {
     if (e.key === "ArrowDown") { e.preventDefault(); setIdx((i) => Math.min(results.length - 1, i + 1)); }
     else if (e.key === "ArrowUp") { e.preventDefault(); setIdx((i) => Math.max(0, i - 1)); }
-    else if (e.key === "Enter") { e.preventDefault(); const live = e.currentTarget.value === q ? results : searchActions(e.currentTarget.value, customWords); const pick = live[e.currentTarget.value === q ? idx : 0]; if (pick) run(pick.a); }
+    else if (e.key === "Enter") { e.preventDefault(); const live = e.currentTarget.value === q ? results : searchActions(e.currentTarget.value, customWords, extraActions); const pick = live[e.currentTarget.value === q ? idx : 0]; if (pick) run(pick.a); }
     else if (e.key === "Escape") { e.preventDefault(); onClose(); }
   };
   const saveWord = () => { const w = word.trim(); if (!w) return; setCustomWords({ ...customWords, [w.toLowerCase()]: target }); setWord(""); setAdding(false); setQ(w); };
@@ -102,7 +102,7 @@ function CommandPalette({ onClose, onRun, customWords, setCustomWords, initialQu
 }
 
 /* ---------- drawer shell ---------- */
-const DRAWER_TABS = [["copilot", "Copilot", Bot], ["pivot", "Pivot", Table2], ["charts", "Charts", BarChart3], ["whatif", "What-If", SlidersHorizontal], ["audit", "Audit", ShieldCheck], ["snapshots", "Snapshots", History]];
+const DRAWER_TABS = [["comments", "Comments", MessageCircle], ["copilot", "Copilot", Bot], ["pivot", "Pivot", Table2], ["charts", "Charts", BarChart3], ["whatif", "What-If", SlidersHorizontal], ["audit", "Audit", ShieldCheck], ["snapshots", "Snapshots", History]];
 function Drawer({ tab, setTab, onClose, children }) {
   return (
     <aside className="flex h-full w-full flex-col border-l border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900 md:w-[380px] md:min-w-[380px]" aria-label="Side panel">

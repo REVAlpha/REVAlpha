@@ -2,7 +2,7 @@ import React, { useState, useEffect, useMemo, useRef, useCallback, memo } from "
 import { createRoot } from "react-dom/client";
 import {
   ResponsiveContainer, BarChart, Bar, LineChart, Line, AreaChart, Area, PieChart, Pie, Cell as PieCell,
-  ScatterChart, Scatter, XAxis, YAxis, ZAxis, CartesianGrid, Tooltip, Legend,
+  ScatterChart, Scatter, XAxis, YAxis, ZAxis, CartesianGrid, Tooltip, Legend, ComposedChart, Treemap, FunnelChart, Funnel, LabelList, ReferenceLine,
 } from "recharts";
 import {
   Search, Mic, MicOff, Undo2, Redo2, Upload, Download, Bold, Italic, AlignLeft, AlignCenter, AlignRight,
@@ -13,7 +13,7 @@ import {
   AlertTriangle, CircleDot, Info, Check, Replace, ListFilter, PaintBucket, Type, Gauge, Camera, Eye, EyeOff,
   LayoutPanelLeft, PanelBottom, PanelRight, Command, Keyboard, CornerDownLeft, Image as ImageIcon, LineChart as LineIcon,
   PieChart as PieIcon, AreaChart as AreaIcon, ScatterChart as ScatterIcon, Calculator, Snowflake, Split, CopyMinus, Highlighter,
-  ArrowDownToLine, Languages, Zap, CalendarDays, StickyNote, ListOrdered, Kanban, GanttChart, LayoutGrid, Settings2, ClipboardList, Workflow, ChevronLeft, ExternalLink, Users, Wifi, WifiOff, CloudUpload,
+  ArrowDownToLine, Languages, Zap, CalendarDays, StickyNote, ListOrdered, Kanban, GanttChart, LayoutGrid, Settings2, ClipboardList, Workflow, ChevronLeft, ExternalLink, Users, Wifi, WifiOff, CloudUpload, Layers, Sigma, Braces,
 } from "lucide-react";
 import * as XLSX from "xlsx-js-style";
 /* =====================================================================
@@ -114,6 +114,11 @@ function tokenize(src) {
         toks.push(mkRef(null, "", rm, start, start + rm[0].length)); i += rm[0].length; continue;
       }
       const im = ID_RE.exec(rest); const id = im[0]; let j = i + id.length;
+      if (src[j] === "[") {
+        let depth = 0, q = j; for (; q < n; q++) { if (src[q] === "[") depth++; else if (src[q] === "]") { depth--; if (depth === 0) break; } }
+        if (depth !== 0) throw ERR("#ERROR!", "Missing ] in table reference");
+        toks.push({ t: "sref", table: id, spec: src.slice(j + 1, q), s: start, e: q + 1 }); i = q + 1; continue;
+      }
       if (src[j] === "!") {
         const rm2 = REF_RE.exec(src.slice(j + 1));
         if (!rm2) throw ERR("#REF!", "Bad reference after sheet name");
@@ -132,7 +137,9 @@ function tokenize(src) {
     if (ch === ")") { toks.push({ t: "rp", s: start, e: i + 1 }); i++; continue; }
     if (ch === "," || ch === ";") { toks.push({ t: "comma", s: start, e: i + 1 }); i++; continue; }
     if (ch === ":") { toks.push({ t: "colon", s: start, e: i + 1 }); i++; continue; }
-    if (ch === "{" || ch === "}") throw ERR("#ERROR!", "Array constants are not supported");
+    if (ch === "[") { let depth = 0, q = i; for (; q < n; q++) { if (src[q] === "[") depth++; else if (src[q] === "]") { depth--; if (depth === 0) break; } } if (depth !== 0) throw ERR("#ERROR!", "Missing ]"); toks.push({ t: "sref", table: "", spec: src.slice(i + 1, q), s: start, e: q + 1 }); i = q + 1; continue; }
+    if (ch === "{") { let q = i + 1; let inS = false; for (; q < n; q++) { if (src[q] === '"') inS = !inS; else if (src[q] === "}" && !inS) break; } if (q >= n) throw ERR("#ERROR!", "Missing }"); toks.push({ t: "arr", v: src.slice(i + 1, q), s: start, e: q + 1 }); i = q + 1; continue; }
+    if (ch === "}") throw ERR("#ERROR!", "Unexpected }");
     throw ERR("#ERROR!", "Unexpected character " + ch);
   }
   return toks;
@@ -157,7 +164,19 @@ function parseFormulaBody(src) {
     if (isOp("-") || isOp("+")) { const t = next(); const a = unary(); return { type: "un", op: t.v, a, s: t.s, e: a.e }; }
     return postfix();
   }
-  function postfix() { let a = primary(); while (isOp("%")) { const t = next(); a = { type: "pct", a, s: a.s, e: t.e }; } return a; }
+  function postfix() {
+    let a = primary();
+    for (;;) {
+      if (isOp("%")) { const t = next(); a = { type: "pct", a, s: a.s, e: t.e }; continue; }
+      if (peek() && peek().t === "lp" && (a.type === "call" || a.paren || a.type === "name")) {
+        next(); const args = [];
+        if (peek() && peek().t === "rp") { const rp = next(); a = { type: "invoke", fn: a, args, s: a.s, e: rp.e }; continue; }
+        for (;;) { args.push(comparison()); const sep = next(); if (!sep) fail("Missing )"); if (sep.t === "rp") { a = { type: "invoke", fn: a, args, s: a.s, e: sep.e }; break; } if (sep.t !== "comma") fail("Expected , or )"); }
+        continue;
+      }
+      return a;
+    }
+  }
   function primary() {
     const t = next(); if (!t) fail("Formula ends too early");
     switch (t.t) {
@@ -173,6 +192,12 @@ function parseFormulaBody(src) {
         return { type: "ref", sheet: t.sheet, r: t.r, c: t.c, s: t.s, e: t.e };
       }
       case "name": return { type: "name", name: t.v, s: t.s, e: t.e };
+      case "sref": return { type: "sref", table: t.table, spec: t.spec, s: t.s, e: t.e };
+      case "arr": {
+        const rows = t.v.split(";").map((row) => row.split(",").map((x) => { const y = x.trim(); if (/^".*"$/.test(y)) return y.slice(1, -1).replace(/""/g, '"'); if (/^(true|false)$/i.test(y)) return /^true$/i.test(y); const n2 = Number(y); return y === "" ? null : Number.isFinite(n2) ? n2 : y; }));
+        const w = Math.max(...rows.map((r) => r.length)); rows.forEach((r) => { while (r.length < w) r.push(null); });
+        return { type: "arrlit", v: rows, s: t.s, e: t.e };
+      }
       case "func": {
         const lp = next(); if (!lp || lp.t !== "lp") fail("Expected (");
         const args = [];
@@ -629,6 +654,50 @@ const FUNCS = {
   CHOOSE: (args) => { const i = toNum(args[0]); if (isErr(i)) return i; return i >= 1 && i < args.length ? args[Math.floor(i)] : ERR("#VALUE!", "Index out of range"); },
   SPARKLINE: (args) => { const vals = flat(args[0]).map((v) => (typeof v === "number" ? v : null)).filter((v) => v !== null); const kind = args[1] == null ? "line" : toStr(args[1]).toLowerCase(); return { spark: vals, kind: kind === "bar" || kind === "column" ? "bar" : "line" }; },
 };
+const padTo = (rows, w) => rows.map((r) => { const o = [...r]; while (o.length < w) o.push(ERR("#N/A")); return o; });
+const regexOf = (pat, ci, flags) => { try { return new RegExp(toStr(pat), (ci ? "i" : "") + (flags || "")); } catch (e) { return ERR("#VALUE!", "Invalid regular expression"); } };
+Object.assign(FUNCS, {
+  VSTACK: (args) => { const as = args.map(as2D); const w = Math.max(...as.map((a) => a[0].length)); return as.flatMap((a) => padTo(a, w)); },
+  HSTACK: (args) => { const as = args.map(as2D); const h = Math.max(...as.map((a) => a.length)); return Array.from({ length: h }, (_, i) => as.flatMap((a) => (a[i] ? a[i] : a[0].map(() => ERR("#N/A"))))); },
+  TAKE: (args) => { const T = as2D(args[0]); const r = args[1] == null ? T.length : toNum(args[1]); const c = args[2] == null ? T[0].length : toNum(args[2]); if (!r || !c) return ERR("#CALC!", "Empty result"); const rows = r > 0 ? T.slice(0, r) : T.slice(r); return rows.map((row) => (c > 0 ? row.slice(0, c) : row.slice(c))); },
+  DROP: (args) => { const T = as2D(args[0]); const r = args[1] == null ? 0 : toNum(args[1]); const c = args[2] == null ? 0 : toNum(args[2]); const rows = r >= 0 ? T.slice(r) : T.slice(0, r); const out = rows.map((row) => (c >= 0 ? row.slice(c) : row.slice(0, c))); return out.length && out[0].length ? out : ERR("#CALC!", "Empty result"); },
+  CHOOSECOLS: (args) => { const T = as2D(args[0]); const idx = args.slice(1).flatMap(flat).map(toNum); if (idx.some((i) => isErr(i) || !i || Math.abs(i) > T[0].length)) return ERR("#VALUE!", "Column index out of range"); return T.map((row) => idx.map((i) => row[i > 0 ? i - 1 : row.length + i])); },
+  CHOOSEROWS: (args) => { const T = as2D(args[0]); const idx = args.slice(1).flatMap(flat).map(toNum); if (idx.some((i) => isErr(i) || !i || Math.abs(i) > T.length)) return ERR("#VALUE!", "Row index out of range"); return idx.map((i) => T[i > 0 ? i - 1 : T.length + i]); },
+  TOCOL: (args) => { const ign = args[1] == null ? 0 : toNum(args[1]); const byCol = args[2] != null && toBool(args[2]) === true; const T = as2D(args[0]); const list = byCol ? T[0].flatMap((_, j) => T.map((r) => r[j])) : T.flat(); const keep = list.filter((v) => !((ign === 1 || ign === 3) && (v === null || v === "")) && !((ign === 2 || ign === 3) && isErr(v))); return keep.length ? keep.map((v) => [v]) : ERR("#CALC!"); },
+  TOROW: (args) => { const r = FUNCS.TOCOL(args); return isErr(r) ? r : [r.map((x) => x[0])]; },
+  WRAPROWS: (args) => { const v = flat(args[0]); const n = toNum(args[1]); if (isErr(n) || n < 1) return ERR("#VALUE!"); const pad = args[2] == null ? ERR("#N/A") : args[2]; const out = []; for (let i = 0; i < v.length; i += n) { const row = v.slice(i, i + n); while (row.length < n) row.push(pad); out.push(row); } return out; },
+  WRAPCOLS: (args) => { const r = FUNCS.WRAPROWS(args); return isErr(r) ? r : r[0].map((_, j) => r.map((row) => row[j])); },
+  TRANSPOSE: (args) => { const T = as2D(args[0]); return T[0].map((_, j) => T.map((r) => r[j])); },
+  XMATCH: (args) => { const { vec } = lookupVec(args[1]); const i = xmatch(args[0], vec, args[2] == null ? 0 : toNum(args[2]), args[3] == null ? 1 : toNum(args[3])); return i < 0 ? ERR("#N/A") : i + 1; },
+  SORTBY: (args) => { const T = as2D(args[0]).map((r, i) => ({ r, i })); const keys = []; for (let k = 1; k < args.length; k += 2) keys.push({ v: as2D(args[k]).map((r) => r[0]), d: args[k + 1] == null ? 1 : toNum(args[k + 1]) }); if (keys.some((k) => k.v.length !== T.length)) return ERR("#VALUE!", "by_array must match the array's rows"); T.sort((a, b) => { for (const k of keys) { const c = cmp(k.v[a.i], k.v[b.i]); if (c) return c * (k.d < 0 ? -1 : 1); } return 0; }); return T.map((x) => x.r); },
+  REGEXTEST: (args) => { const re = regexOf(args[1], args[2] != null && toNum(args[2]) === 1); if (isErr(re)) return re; return mapArr(args[0], (x) => re.test(toStr(x))); },
+  REGEXEXTRACT: (args) => {
+    const mode = args[2] == null ? 0 : toNum(args[2]); const re = regexOf(args[1], args[3] != null && toNum(args[3]) === 1, mode === 1 ? "g" : ""); if (isErr(re)) return re; const t = toStr(args[0]);
+    if (mode === 1) { const all = [...t.matchAll(re)].map((m) => [m[0]]); return all.length ? all : ERR("#N/A", "No match"); }
+    const m = re.exec(t); if (!m) return ERR("#N/A", "No match"); if (mode === 2) return m.length > 1 ? [m.slice(1).map((x) => x ?? "")] : ERR("#N/A", "Pattern has no groups"); return m[0];
+  },
+  REGEXREPLACE: (args) => { const occ = args[3] == null ? 0 : toNum(args[3]); const re = regexOf(args[1], args[4] != null && toNum(args[4]) === 1, "g"); if (isErr(re)) return re; const rep = toStr(args[2]); return mapArr(args[0], (x) => { let n = 0; const t = toStr(x); if (!occ) return t.replace(re, rep); const all = [...t.matchAll(re)]; const target = occ > 0 ? occ : all.length + occ + 1; return t.replace(re, (...m) => { n++; return n === target ? m[0].replace(new RegExp(re.source, re.flags.replace("g", "")), rep) : m[0]; }); }); },
+  SUBTOTAL: (args) => { const f = toNum(args[0]) % 100; const rest = args.slice(1); const map = { 1: "AVERAGE", 2: "COUNT", 3: "COUNTA", 4: "MAX", 5: "MIN", 6: "PRODUCT", 7: "STDEV", 8: "STDEV.P", 9: "SUM" }; const fn = FUNCS[map[f]]; return fn ? fn(rest) : ERR("#VALUE!", "SUBTOTAL function number must be 1-9 or 101-109"); },
+  PERCENTOF: (args) => { const a = numsOf([args[0]]), b = numsOf([args[1]]); if (isErr(a)) return a; if (isErr(b)) return b; const sb = b.reduce((x, y) => x + y, 0); return sb ? a.reduce((x, y) => x + y, 0) / sb : ERR("#DIV/0!"); },
+  QUERY: (args) => { try { return runQuery(as2D(args[0]), args[1], args[2]); } catch (e) { return isErr(e) ? e : ERR("#VALUE!", String(e.message || e)); } },
+  "FORECAST.LINEAR": (args) => { const x = toNum(args[0]); const ys = as2D(args[1]).flat(), xs = as2D(args[2]).flat(); const pts = ys.map((y, i) => [xs[i], y]).filter(([a, b]) => typeof a === "number" && typeof b === "number"); if (pts.length < 2) return ERR("#DIV/0!"); const mx = pts.reduce((s2, p) => s2 + p[0], 0) / pts.length, my = pts.reduce((s2, p) => s2 + p[1], 0) / pts.length; const sxx = pts.reduce((s2, p) => s2 + (p[0] - mx) ** 2, 0); if (!sxx) return ERR("#DIV/0!"); const b = pts.reduce((s2, p) => s2 + (p[0] - mx) * (p[1] - my), 0) / sxx; return mapArr(x, (xx) => my + b * (toNum(xx) - mx)); },
+  "FORECAST.ETS": (args) => etsCall(args, "value"),
+  "FORECAST.ETS.CONFINT": (args) => etsCall(args, "confint"),
+  "FORECAST.ETS.SEASONALITY": (args) => etsCall([null, args[0], args[1], args[2]], "season"),
+});
+function etsCall(args, kind) {
+  const ys0 = as2D(args[1]).flat(), xs0 = as2D(args[2]).flat(); const pts = ys0.map((y, i) => [toDate(xs0[i]), y]).filter(([x, y]) => typeof x === "number" && typeof y === "number").sort((a, b) => a[0] - b[0]);
+  if (pts.length < 3) return ERR("#VALUE!", "Need at least 3 points");
+  const steps = pts.slice(1).map((p, i) => p[0] - pts[i][0]).sort((a, b) => a - b); const step = steps[Math.floor(steps.length / 2)] || 1;
+  const seasonArg = kind === "confint" ? args[4] : args[3]; const season = seasonArg == null ? -1 : toNum(seasonArg) === 1 ? -1 : toNum(seasonArg);
+  const M = etsModel(pts.map((p) => p[1]), isErr(season) ? -1 : season);
+  if (kind === "season") return M.m;
+  const last = pts[pts.length - 1][0];
+  return mapArr(args[0], (t0) => { const t = toDate(t0); if (isErr(t)) return t; const h = Math.max(1, Math.round((t - last) / step)); if (kind === "value") return etsForecast(M, h); const conf = args[3] == null ? 0.95 : toNum(args[3]); const z = conf >= 0.99 ? 2.576 : conf >= 0.95 ? 1.96 : conf >= 0.9 ? 1.645 : 1.282; return z * M.sigma * Math.sqrt(h); });
+}
+FUNCS.FORECAST = FUNCS["FORECAST.LINEAR"];
+FUNCS.ROWS = (args) => as2D(args[0]).length; FUNCS.COLUMNS = (args) => as2D(args[0])[0].length;
+const ENGINE_FNS = new Set(["ROW", "COLUMN", "LET", "LAMBDA", "MAP", "REDUCE", "SCAN", "BYROW", "BYCOL", "MAKEARRAY", "GROUPBY", "PIVOTBY", "DATATABLE", "PY"]);
 FUNCS["RANK.EQ"] = FUNCS.RANK; FUNCS["STDEV.S"] = FUNCS.STDEV; FUNCS["CEILING.MATH"] = FUNCS.CEILING; FUNCS["FLOOR.MATH"] = FUNCS.FLOOR;
 const LAZY = new Set(["IF", "IFS", "IFERROR", "IFNA"]);
 const FUNC_DOCS = {
@@ -649,6 +718,15 @@ const FUNC_DOCS = {
   MAXIFS: "MAXIFS(max_range, range1, criteria1, …)", MINIFS: "MINIFS(min_range, range1, criteria1, …)", LARGE: "LARGE(array, k)", SMALL: "SMALL(array, k)", RANK: "RANK(number, ref, [ascending])", "RANK.EQ": "RANK.EQ(number, ref, [ascending])",
   STDEV: "STDEV(number1, …) — sample", "STDEV.S": "STDEV.S(number1, …)", "STDEV.P": "STDEV.P(number1, …) — population", CEILING: "CEILING(number, significance)", FLOOR: "FLOOR(number, significance)",
   HLOOKUP: "HLOOKUP(lookup, table, row_index, [approximate])", CHOOSE: "CHOOSE(index, value1, value2, …)",
+  LET: "LET(name, value, [name2, value2, …], calculation)", LAMBDA: "LAMBDA(param1, …, calculation) — save in Name Manager to reuse",
+  MAP: "MAP(array, LAMBDA(x, …))", REDUCE: "REDUCE(initial, array, LAMBDA(acc, x, …))", SCAN: "SCAN(initial, array, LAMBDA(acc, x, …))", BYROW: "BYROW(array, LAMBDA(row, …))", BYCOL: "BYCOL(array, LAMBDA(col, …))", MAKEARRAY: "MAKEARRAY(rows, cols, LAMBDA(r, c, …))",
+  GROUPBY: "GROUPBY(row_fields, values, function, [field_headers], [total_depth], [sort_order], [filter])", PIVOTBY: "PIVOTBY(row_fields, col_fields, values, function, [field_headers])",
+  VSTACK: "VSTACK(array1, array2, …)", HSTACK: "HSTACK(array1, array2, …)", TAKE: "TAKE(array, rows, [cols])", DROP: "DROP(array, rows, [cols])", CHOOSECOLS: "CHOOSECOLS(array, col1, …)", CHOOSEROWS: "CHOOSEROWS(array, row1, …)",
+  TOCOL: "TOCOL(array, [ignore], [by_col])", TOROW: "TOROW(array, [ignore], [by_col])", WRAPROWS: "WRAPROWS(vector, wrap_count, [pad])", WRAPCOLS: "WRAPCOLS(vector, wrap_count, [pad])", TRANSPOSE: "TRANSPOSE(array)", XMATCH: "XMATCH(lookup, array, [match_mode], [search_mode])", SORTBY: "SORTBY(array, by_array1, [order1], …)",
+  REGEXTEST: "REGEXTEST(text, pattern, [case_insensitive])", REGEXEXTRACT: "REGEXEXTRACT(text, pattern, [0 first|1 all|2 groups], [case_insensitive])", REGEXREPLACE: "REGEXREPLACE(text, pattern, replacement, [occurrence], [case_insensitive])",
+  SUBTOTAL: "SUBTOTAL(function_num, ref1, …) — 9 SUM, 1 AVERAGE, 2 COUNT, 4 MAX, 5 MIN", PERCENTOF: "PERCENTOF(subset, all)", QUERY: "QUERY(data, \"select C, sum(K) where L = 'Active' group by C order by sum(K) desc\", [headers])",
+  ROWS: "ROWS(array)", COLUMNS: "COLUMNS(array)", ROW: "ROW([ref])", COLUMN: "COLUMN([ref])", "FORECAST.LINEAR": "FORECAST.LINEAR(x, known_y, known_x)", FORECAST: "FORECAST(x, known_y, known_x)", "FORECAST.ETS": "FORECAST.ETS(target_date, values, timeline, [seasonality])", "FORECAST.ETS.CONFINT": "FORECAST.ETS.CONFINT(target_date, values, timeline, [confidence], [seasonality])", "FORECAST.ETS.SEASONALITY": "FORECAST.ETS.SEASONALITY(values, timeline)",
+  DATATABLE: "DATATABLE(result_cell, input_cell, values, [input_cell2, values2]) — what-if table, spills", PY: "PY(\"python code\") — use xl(\"A1:B9\") for data; pandas available",
   SPARKLINE: "SPARKLINE(range, [\"line\"|\"bar\"]) — in-cell mini chart", PRODUCT: "PRODUCT(number1, …)", SUMPRODUCT: "SUMPRODUCT(array1, [array2], …)", COUNTBLANK: "COUNTBLANK(range)",
 };
 const FUNC_NAMES = Object.keys(FUNC_DOCS).sort();
@@ -657,12 +735,70 @@ const FUNC_NAMES = Object.keys(FUNC_DOCS).sort();
 const LIT_CACHE = new Map();
 const litValue = (raw) => { if (typeof raw !== "string") return parseLiteral(raw); let v = LIT_CACHE.get(raw); if (v === undefined) { v = parseLiteral(raw); if (LIT_CACHE.size > 300000) LIT_CACHE.clear(); LIT_CACHE.set(raw, v === undefined ? null : v); } return v; };
 const keyOf = (sid, r, c) => sid + "!" + r + "," + c;
-const SPILL_RE = /\b(UNIQUE|SORT|FILTER|TEXTSPLIT|SEQUENCE)\s*\(/i;
+const SPILL_RE = /\b(UNIQUE|SORT|SORTBY|FILTER|TEXTSPLIT|SEQUENCE|GROUPBY|PIVOTBY|VSTACK|HSTACK|TAKE|DROP|CHOOSECOLS|CHOOSEROWS|TOCOL|TOROW|WRAPROWS|WRAPCOLS|MAP|SCAN|BYROW|BYCOL|MAKEARRAY|QUERY|DATATABLE|PY|REGEXEXTRACT|LET|TRANSPOSE)\s*\(|\[|\{/i;
+const isLambda = (v) => v && typeof v === "object" && (v.lambda || v.fnref);
+let DT_DEPTH = 0;
+/* Python bridge: filled in by the app (Pyodide). get(key) -> {state, value|msg} */
+const PYBRIDGE = { get: () => null, request: () => {} };
+/* Holt-Winters (additive) for FORECAST.ETS, cached by series */
+const ETS_CACHE = new Map();
+function etsModel(ys, season) {
+  const key = season + "|" + ys.join(","); const hit = ETS_CACHE.get(key); if (hit) return hit;
+  const n = ys.length; let m = season;
+  if (m === -1) { // auto-detect seasonality from autocorrelation of differenced series
+    const d = ys.slice(1).map((y, i) => y - ys[i]); const mean = d.reduce((a, b) => a + b, 0) / (d.length || 1); const v = d.reduce((a, b) => a + (b - mean) ** 2, 0) || 1;
+    let best = 0, bestAc = 0.3; for (let lag = 2; lag <= Math.min(Math.floor(n / 2), 366); lag++) { let s2 = 0; for (let i = lag; i < d.length; i++) s2 += (d[i] - mean) * (d[i - lag] - mean); const ac = s2 / v; if (ac > bestAc) { bestAc = ac; best = lag; } }
+    m = best;
+  }
+  if (m < 2 || n < 2 * m) m = 0;
+  let bestM = null; const grid = [0.1, 0.2, 0.35, 0.5, 0.7, 0.9]; const bgrid = [0.01, 0.05, 0.15, 0.3]; const ggrid = m ? [0.05, 0.15, 0.3, 0.5] : [0];
+  for (const a of grid) for (const b of bgrid) for (const g of ggrid) {
+    let L = m ? ys.slice(0, m).reduce((x, y) => x + y, 0) / m : ys[0]; let T = m && n >= 2 * m ? (ys.slice(m, 2 * m).reduce((x, y) => x + y, 0) - ys.slice(0, m).reduce((x, y) => x + y, 0)) / (m * m) : n > 1 ? ys[1] - ys[0] : 0;
+    const S = m ? ys.slice(0, m).map((y) => y - L) : []; let sse = 0; let cnt = 0;
+    for (let t = m ? m : 1; t < n; t++) { const sI = m ? S[t % m] : 0; const f = L + T + sI; const e = ys[t] - f; sse += e * e; cnt++; const Lp = L; L = a * (ys[t] - sI) + (1 - a) * (L + T); T = b * (L - Lp) + (1 - b) * T; if (m) S[t % m] = g * (ys[t] - L) + (1 - g) * sI; }
+    if (!bestM || sse < bestM.sse) bestM = { a, b, g, L, T, S: [...S], sse, m, n, sigma: Math.sqrt(sse / Math.max(1, cnt)) };
+  }
+  if (ETS_CACHE.size > 200) ETS_CACHE.clear(); ETS_CACHE.set(key, bestM); return bestM;
+}
+const etsForecast = (M, h) => M.L + h * M.T + (M.m ? M.S[(M.n - 1 + h) % M.m] : 0);
+/* QUERY: select / where / group by / order by / limit over a 2D array */
+function runQuery(data, q, headersArg) {
+  if (!data.length) return ERR("#N/A");
+  const hasHead = headersArg != null ? toNum(headersArg) > 0 : data[0].every((v) => typeof v === "string") && data.length > 1 && data[1].some((v) => typeof v === "number");
+  const head = hasHead ? data[0].map((h, i) => toStr(h) || colName(i)) : data[0].map((_, i) => colName(i)); const rows = hasHead ? data.slice(1) : data;
+  const colOf = (tok) => { const t = tok.trim().replace(/^`|`$/g, ""); const L = /^[A-Za-z]{1,2}$/.test(t) ? colIndex(t) : -1; if (L >= 0 && L < head.length) return L; const hi = head.findIndex((h) => h.toLowerCase() === t.toLowerCase()); if (hi >= 0) return hi; const cm = /^Col(\d+)$/i.exec(t); if (cm) return +cm[1] - 1; throw ERR("#VALUE!", "Unknown column " + t); };
+  const src = String(q); const kw = /\b(select|where|group\s+by|pivot|order\s+by|limit|offset|label)\b/gi; const parts = {}; let m2; const marks = [];
+  while ((m2 = kw.exec(src))) { const inStr = (src.slice(0, m2.index).match(/'/g) || []).length % 2 === 1; if (!inStr) marks.push({ k: m2[1].toLowerCase().replace(/\s+/g, " "), i: m2.index, e: kw.lastIndex }); }
+  marks.forEach((mk, i) => { parts[mk.k] = src.slice(mk.e, i + 1 < marks.length ? marks[i + 1].i : src.length).trim(); });
+  let out = rows;
+  if (parts.where) {
+    const ors = parts.where.split(/\s+or\s+/i).map((o) => o.split(/\s+and\s+/i));
+    const test = (row, cond) => { const mm = /^\s*(.+?)\s*(>=|<=|!=|<>|=|>|<|contains|starts with|ends with|is not null|is null)\s*(.*)$/i.exec(cond); if (!mm) throw ERR("#VALUE!", "Bad condition " + cond); const v = row[colOf(mm[1])]; const op = mm[2].toLowerCase(); let rhs = mm[3].trim(); if (op === "is null") return v === null || v === ""; if (op === "is not null") return !(v === null || v === ""); rhs = /^'.*'$/.test(rhs) || /^".*"$/.test(rhs) ? rhs.slice(1, -1) : parseLiteral(rhs); const sv = toStr(v).toLowerCase(), sr = toStr(rhs).toLowerCase(); if (op === "contains") return sv.includes(sr); if (op === "starts with") return sv.startsWith(sr); if (op === "ends with") return sv.endsWith(sr); const c2 = cmp(v, rhs); return op === "=" ? c2 === 0 : op === "!=" || op === "<>" ? c2 !== 0 : op === ">" ? c2 > 0 : op === "<" ? c2 < 0 : op === ">=" ? c2 >= 0 : c2 <= 0; };
+    out = out.filter((row) => ors.some((ands) => ands.every((c2) => test(row, c2))));
+  }
+  const sel = (parts.select || "*").trim();
+  const items = sel === "*" ? head.map((_, i) => ({ c: i })) : sel.split(",").map((x) => { const am = /^\s*(sum|avg|count|min|max)\s*\(\s*(.+?)\s*\)\s*$/i.exec(x); return am ? { agg: am[1].toLowerCase(), c: colOf(am[2]) } : { c: colOf(x) }; });
+  let result; let labels = items.map((it) => (it.agg ? it.agg + " " + head[it.c] : head[it.c]));
+  const aggF = (agg, list) => { const nums = list.filter((v) => typeof v === "number"); if (agg === "count") return list.filter((v) => v !== null && v !== "").length; if (!nums.length) return null; if (agg === "sum") return nums.reduce((a, b) => a + b, 0); if (agg === "avg") return nums.reduce((a, b) => a + b, 0) / nums.length; if (agg === "min") return Math.min(...nums); return Math.max(...nums); };
+  if (parts["group by"] || items.some((it) => it.agg)) {
+    const gcols = parts["group by"] ? parts["group by"].split(",").map(colOf) : []; const groups = new Map();
+    for (const row of out) { const k = gcols.map((g) => toStr(row[g])).join("\u0001"); if (!groups.has(k)) groups.set(k, []); groups.get(k).push(row); }
+    result = [...groups.values()].map((grp) => items.map((it) => (it.agg ? aggF(it.agg, grp.map((r) => r[it.c])) : grp[0][it.c])));
+  } else result = out.map((row) => items.map((it) => row[it.c]));
+  if (parts["order by"]) { const keys = parts["order by"].split(",").map((x) => { const mm = /^(.+?)(\s+(asc|desc))?$/i.exec(x.trim()); const t = mm[1].trim(); const am = /^(sum|avg|count|min|max)\s*\((.+)\)$/i.exec(t); const idx = am ? items.findIndex((it) => it.agg === am[1].toLowerCase() && it.c === colOf(am[2])) : items.findIndex((it) => !it.agg && it.c === colOf(t)); return { idx, dir: mm[3] && mm[3].toLowerCase() === "desc" ? -1 : 1 }; }).filter((k) => k.idx >= 0); result.sort((a, b) => { for (const k of keys) { const c2 = cmp(a[k.idx], b[k.idx]); if (c2) return c2 * k.dir; } return 0; }); }
+  if (parts.offset) result = result.slice(parseInt(parts.offset, 10) || 0);
+  if (parts.limit) result = result.slice(0, parseInt(parts.limit, 10) || 0);
+  if (parts.label) { for (const l of parts.label.split(",")) { const mm = /^\s*(.+?)\s+'(.*)'\s*$/.exec(l); if (!mm) continue; const t = mm[1].trim(); const am = /^(sum|avg|count|min|max)\s*\((.+)\)$/i.exec(t); const idx = am ? items.findIndex((it) => it.agg === am[1].toLowerCase() && it.c === colOf(am[2])) : items.findIndex((it) => !it.agg && it.c === colOf(t)); if (idx >= 0) labels[idx] = mm[2]; } }
+  return [labels, ...result.map((r) => r.map((v) => (v === undefined ? null : v)))];
+}
 
 function createEngine(wb, overrides) {
   const byId = new Map(); const byName = new Map();
   for (const sh of wb.sheets) { byId.set(sh.id, sh); byName.set(sh.name.toLowerCase(), sh); }
   const names = wb.names || {};
+  const tables = new Map();
+  for (const sh of wb.sheets) for (const t of sh.tables || []) { const g = parseRangeA1(t.range); if (g) tables.set(t.name.toLowerCase(), { ...t, sh, g }); }
+  const tableAt = (sid, r, c) => { for (const t of tables.values()) if (t.sh.id === sid && r >= t.g.r1 && r <= t.g.r2 && c >= t.g.c1 && c <= t.g.c2) return t; return null; };
   const memo = new Map(); const stack = new Set(); const spill = new Map(); const anchors = new Map();
   const ensured = new Set(); const candidates = new Map();
   const cycles = new Set();
@@ -712,7 +848,8 @@ function createEngine(wb, overrides) {
     try {
       const ast = parseCached(raw.slice(1));
       if (ast.type === "perr") v = ast.err;
-      else v = evalNode(ast, { sid: sh.id });
+      else v = evalNode(ast, { sid: sh.id, r, c });
+      if (isLambda(v)) v = ERR("#CALC!", "A function can't be shown in a cell. Call it, e.g. =MyFunc(A1)");
     } catch (e) { v = isErr(e) ? e : ERR("#VALUE!", String(e && e.message || e)); }
     stack.delete(k);
     if (cycles.has(k) && !isErr(v)) v = ERR("#CIRCULAR!", "Circular reference");
@@ -744,10 +881,15 @@ function createEngine(wb, overrides) {
     for (let r = r1; r <= r2; r++) { const row = []; for (let c = c1; c <= c2; c++) { const v = getValue(sh, r, c); row.push(isSpark(v) ? null : v); } out.push(row); }
     return out;
   }
+  const nameStack = new Set();
   function resolveName(name, ctx) {
-    const key = Object.keys(names).find((n) => n.toLowerCase() === name.toLowerCase());
-    if (!key) return ERR("#NAME?", "Unknown name " + name);
-    const def = names[key]; const sh = byId.get(def.sheet); if (!sh) return ERR("#REF!");
+    const lname = name.toLowerCase();
+    if (ctx.scope && ctx.scope.has(lname)) return ctx.scope.get(lname);
+    const key = Object.keys(names).find((n) => n.toLowerCase() === lname);
+    if (!key) { const up = name.toUpperCase(); if (FUNCS[up] || ENGINE_FNS.has(up)) return { fnref: up }; return ERR("#NAME?", "Unknown name " + name); }
+    const def = names[key];
+    if (def.formula) { if (nameStack.has(lname)) return ERR("#CIRCULAR!"); nameStack.add(lname); try { const ast = parseCached(String(def.formula).replace(/^=/, "")); return ast.type === "perr" ? ast.err : evalNode(ast, { sid: ctx.sid, r: ctx.r, c: ctx.c }); } finally { nameStack.delete(lname); } }
+    const sh = byId.get(def.sheet); if (!sh) return ERR("#REF!");
     const g = parseRangeA1(def.ref); if (!g) return ERR("#REF!");
     if (g.r1 === g.r2 && g.c1 === g.c2) return getValue(sh, g.r1, g.c1);
     return rangeValues(sh, g.r1, g.c1, g.r2, g.c2);
@@ -759,6 +901,10 @@ function createEngine(wb, overrides) {
       case "ref": { const sh = sheetFor(node.sheet, ctx.sid); if (!sh) return ERR("#REF!", "Sheet not found"); return getValue(sh, node.r, node.c); }
       case "range": { const sh = sheetFor(node.sheet, ctx.sid); if (!sh) return ERR("#REF!", "Sheet not found"); if ((node.r2 - node.r1 + 1) * (node.c2 - node.c1 + 1) > 200000) return ERR("#VALUE!", "Range too large"); return rangeValues(sh, node.r1, node.c1, node.r2, node.c2); }
       case "name": return resolveName(node.name, ctx);
+      case "sref": return resolveSref(node, ctx);
+      case "arrlit": return node.v;
+      case "val": return node.v;
+      case "invoke": { const fv = evalNode(node.fn, ctx); if (!isLambda(fv)) return isErr(fv) ? fv : ERR("#VALUE!", "Not a function"); return applyFn(fv, node.args.map((a) => evalNode(a, ctx)), ctx); }
       case "un": { const a = evalNode(node.a, ctx); return mapArr(a, (x) => { const n = toNum(x); return isErr(n) ? n : node.op === "-" ? -n : n; }); }
       case "pct": { const a = evalNode(node.a, ctx); return mapArr(a, (x) => { const n = toNum(x); return isErr(n) ? n : n / 100; }); }
       case "bin": { const l = evalNode(node.l, ctx); const r = evalNode(node.r, ctx); return broadcast(l, r, (a, b) => binScalar(node.op, a, b)); }
@@ -766,8 +912,118 @@ function createEngine(wb, overrides) {
       default: return ERR("#VALUE!");
     }
   }
+  function resolveSref(node, ctx) {
+    let t = node.table ? tables.get(node.table.toLowerCase()) : tableAt(ctx.sid, ctx.r ?? -1, ctx.c ?? -1);
+    if (!t) return ERR("#REF!", node.table ? "No table named " + node.table : "Not inside a table");
+    const { g, sh } = t; const hdr = []; for (let c = g.c1; c <= g.c2; c++) hdr.push(toStr(getValue(sh, g.r1, c)).trim().toLowerCase());
+    const dataR1 = g.r1 + 1, dataR2 = g.r2 - (t.totals ? 1 : 0);
+    let spec = node.spec.trim(); let rows = [dataR1, dataR2]; let cols = [g.c1, g.c2]; let thisRow = false;
+    const parts = spec.startsWith("[") ? spec.split(/\]\s*,\s*\[|\]\s*:\s*\[/).map((x) => x.replace(/^\[|\]$/g, "")) : [spec];
+    const colSpan = /\]\s*:\s*\[/.test(spec);
+    const colsFound = [];
+    for (let part of parts) {
+      part = part.trim(); if (!part) continue;
+      if (part.startsWith("@")) { thisRow = true; part = part.slice(1).replace(/^\[|\]$/g, "").trim(); if (!part) continue; }
+      const sp = part.toLowerCase();
+      if (sp === "#all") rows = [g.r1, g.r2]; else if (sp === "#data") rows = [dataR1, dataR2]; else if (sp === "#headers") rows = [g.r1, g.r1]; else if (sp === "#totals") { if (!t.totals) return ERR("#REF!", "Table has no total row"); rows = [g.r2, g.r2]; } else if (sp === "#this row") thisRow = true;
+      else { const ci = hdr.indexOf(part.replace(/'(.)/g, "$1").toLowerCase()); if (ci < 0) return ERR("#REF!", "No column [" + part + "] in " + t.name); colsFound.push(g.c1 + ci); }
+    }
+    if (colsFound.length) cols = colSpan && colsFound.length === 2 ? [Math.min(...colsFound), Math.max(...colsFound)] : [colsFound[0], colsFound[colsFound.length - 1]];
+    if (thisRow) { const r = ctx.r; if (r === undefined || r < dataR1 || r > g.r2) return ERR("#VALUE!", "@ needs a formula inside the table's rows"); rows = [r, r]; }
+    if (rows[0] === rows[1] && cols[0] === cols[1]) return getValue(sh, rows[0], cols[0]);
+    if (rows[1] < rows[0]) return [[null]];
+    return rangeValues(sh, rows[0], cols[0], rows[1], cols[1]);
+  }
+  function applyFn(fv, args, ctx) {
+    if (fv.fnref) { const f = FUNCS[fv.fnref]; if (f) { for (const v of args) if (isErr(v)) return v; return f(args, ctx); } return callFn({ type: "call", name: fv.fnref, args: args.map((v) => ({ type: "val", v })) }, ctx); }
+    if (args.length > fv.params.length) return ERR("#VALUE!", "Too many arguments");
+    const scope = new Map(fv.scope); fv.params.forEach((p, i) => scope.set(p, args[i] === undefined ? null : args[i]));
+    return evalNode(fv.body, { ...ctx, scope });
+  }
+  const colsOf = (a) => { const A2 = as2D(a); return A2[0].map((_, j) => A2.map((r) => r[j])); };
+  function aggregate(fv, list, ctx) { const v = applyFn(fv, [list.map((x) => [x])], ctx); return isArr(v) ? v[0][0] : v; }
+  function groupBy(rowF, vals, fv, fh, totalDepth, sortOrder, filt, ctx) {
+    const R = as2D(rowF), V = as2D(vals); if (R.length !== V.length) return ERR("#VALUE!", "row_fields and values must have the same number of rows");
+    let start = 0; const auto = fh == null; const fhv = auto ? (V.length > 1 && V[0].some((x) => typeof x === "string") && V[1].some((x) => typeof x === "number") ? 3 : 0) : toNum(fh);
+    if (fhv === 1 || fhv === 3) start = 1;
+    const keep = filt ? as2D(filt).map((r) => toBool(r[0]) === true) : null;
+    const groups = new Map();
+    for (let i = start; i < R.length; i++) { if (keep && !keep[i]) continue; const key = R[i].map(toStr).join("\u0001"); if (!groups.has(key)) groups.set(key, { keys: R[i], rows: [] }); groups.get(key).rows.push(V[i]); }
+    let out = [...groups.values()].map((g) => [...g.keys, ...V[0].map((_, j) => aggregate(fv, g.rows.map((r) => r[j]), ctx))]);
+    const nk = R[0].length; const so = sortOrder == null ? 1 : toNum(sortOrder); const idx = Math.abs(so) - 1;
+    if (idx >= 0) out.sort((a, b) => cmp(a[idx], b[idx]) * (so < 0 ? -1 : 1));
+    const td = totalDepth == null ? 1 : toNum(totalDepth);
+    if (td !== 0) { const all = []; for (const g of groups.values()) all.push(...g.rows); const tot = [..."x".repeat(nk)].map((_, i) => (i === 0 ? "Total" : "")).concat(V[0].map((_, j) => aggregate(fv, all.map((r) => r[j]), ctx))); out.push(tot); }
+    if (fhv === 3 || fhv === 2) out.unshift([...R[0].map((h, i) => (fhv === 3 ? h : "Row Field " + (i + 1))), ...V[0].map((h, j) => (fhv === 3 ? h : "Value " + (j + 1)))]);
+    return out.length ? out : ERR("#N/A");
+  }
+  function pivotBy(rowF, colF, vals, fv, ctx, fh) {
+    const R = as2D(rowF), C = as2D(colF), V = as2D(vals); if (R.length !== V.length || C.length !== V.length) return ERR("#VALUE!", "Fields and values must have the same number of rows");
+    const auto = fh == null; const fhv = auto ? (V.length > 1 && typeof V[0][0] === "string" && typeof V[1][0] === "number" ? 3 : 0) : toNum(fh); const start = fhv === 1 || fhv === 3 ? 1 : 0;
+    const rk = [], ck = [], cells = new Map(); const rs = new Set(), cs = new Set();
+    for (let i = start; i < V.length; i++) { const a = toStr(R[i][0]), b = toStr(C[i][0]); if (!rs.has(a)) { rs.add(a); rk.push(R[i][0]); } if (!cs.has(b)) { cs.add(b); ck.push(C[i][0]); } const k = a + "\u0001" + b; if (!cells.has(k)) cells.set(k, []); cells.get(k).push(V[i][0]); }
+    rk.sort(cmp); ck.sort(cmp);
+    const out = [[fhv === 3 ? R[0][0] : "", ...ck, "Total"]];
+    for (const a of rk) { const row = [a]; const all = []; for (const b of ck) { const l = cells.get(toStr(a) + "\u0001" + toStr(b)); row.push(l ? aggregate(fv, l, ctx) : null); if (l) all.push(...l); } row.push(aggregate(fv, all, ctx)); out.push(row); }
+    const totRow = ["Total"]; const every = []; for (const b of ck) { const l = []; for (const a of rk) { const x = cells.get(toStr(a) + "\u0001" + toStr(b)); if (x) l.push(...x); } every.push(...l); totRow.push(aggregate(fv, l, ctx)); } totRow.push(aggregate(fv, every, ctx)); out.push(totRow);
+    return out;
+  }
+  function engineFn(name, node, ctx) {
+    const a = node.args; const ev = (i) => (a[i] === undefined || a[i].type === "empty" ? null : evalNode(a[i], ctx));
+    switch (name) {
+      case "ROW": case "COLUMN": { const x = a[0]; if (!x || x.type === "empty") return name === "ROW" ? (ctx.r ?? 0) + 1 : (ctx.c ?? 0) + 1; if (x.type === "ref") return name === "ROW" ? x.r + 1 : x.c + 1; if (x.type === "range") return name === "ROW" ? Array.from({ length: x.r2 - x.r1 + 1 }, (_, i) => [x.r1 + i + 1]) : [Array.from({ length: x.c2 - x.c1 + 1 }, (_, i) => x.c1 + i + 1)]; return ERR("#VALUE!"); }
+      case "LET": {
+        if (a.length < 3 || a.length % 2 === 0) return ERR("#VALUE!", "LET needs name, value pairs and a final calculation");
+        const scope = new Map(ctx.scope || []); const c2 = { ...ctx, scope };
+        for (let i = 0; i + 1 < a.length; i += 2) { if (a[i].type !== "name") return ERR("#VALUE!", "LET names must be plain names"); scope.set(a[i].name.toLowerCase(), evalNode(a[i + 1], c2)); }
+        return evalNode(a[a.length - 1], c2);
+      }
+      case "LAMBDA": {
+        if (!a.length) return ERR("#VALUE!", "LAMBDA needs a calculation");
+        const params = a.slice(0, -1).map((x) => (x.type === "name" ? x.name.toLowerCase() : null)); if (params.includes(null)) return ERR("#VALUE!", "LAMBDA parameters must be names");
+        return { lambda: true, params, body: a[a.length - 1], scope: new Map(ctx.scope || []) };
+      }
+      case "MAP": { const fv = ev(a.length - 1); if (!isLambda(fv)) return ERR("#VALUE!", "MAP needs a LAMBDA"); const arrs = a.slice(0, -1).map((_, i) => as2D(ev(i))); return arrs[0].map((row, i) => row.map((_, j) => { const v = applyFn(fv, arrs.map((x) => (x[i] ? x[i][j] : null)), ctx); return isArr(v) ? v[0][0] : v; })); }
+      case "REDUCE": { const fv = ev(2); if (!isLambda(fv)) return ERR("#VALUE!", "REDUCE needs a LAMBDA"); let acc = ev(0); for (const v of as2D(ev(1)).flat()) acc = applyFn(fv, [acc, v], ctx); return acc; }
+      case "SCAN": { const fv = ev(2); if (!isLambda(fv)) return ERR("#VALUE!", "SCAN needs a LAMBDA"); let acc = ev(0); return as2D(ev(1)).map((row) => row.map((v) => { acc = applyFn(fv, [acc, v], ctx); return isArr(acc) ? acc[0][0] : acc; })); }
+      case "BYROW": { const fv = ev(1); if (!isLambda(fv)) return ERR("#VALUE!", "BYROW needs a LAMBDA"); return as2D(ev(0)).map((row) => { const v = applyFn(fv, [[row]], ctx); return [isArr(v) ? v[0][0] : v]; }); }
+      case "BYCOL": { const fv = ev(1); if (!isLambda(fv)) return ERR("#VALUE!", "BYCOL needs a LAMBDA"); return [colsOf(ev(0)).map((col) => { const v = applyFn(fv, [col.map((x) => [x])], ctx); return isArr(v) ? v[0][0] : v; })]; }
+      case "MAKEARRAY": { const r = toNum(ev(0)), c = toNum(ev(1)), fv = ev(2); if (isErr(r)) return r; if (isErr(c)) return c; if (!isLambda(fv)) return ERR("#VALUE!", "MAKEARRAY needs a LAMBDA"); if (r * c > 100000 || r < 1 || c < 1) return ERR("#VALUE!"); return Array.from({ length: r }, (_, i) => Array.from({ length: c }, (_, j) => { const v = applyFn(fv, [i + 1, j + 1], ctx); return isArr(v) ? v[0][0] : v; })); }
+      case "GROUPBY": { const fv = ev(2); if (!isLambda(fv)) return ERR("#VALUE!", "GROUPBY needs a function such as SUM"); return groupBy(ev(0), ev(1), fv, ev(3), ev(4), ev(5), ev(6), ctx); }
+      case "PIVOTBY": { const fv = ev(3); if (!isLambda(fv)) return ERR("#VALUE!", "PIVOTBY needs a function such as SUM"); return pivotBy(ev(0), ev(1), ev(2), fv, ctx, ev(4)); }
+      case "DATATABLE": {
+        if (DT_DEPTH > 0) return ERR("#CIRCULAR!", "Data tables can't nest");
+        const target = a[0]; const in1 = a[1]; if (!target || target.type !== "ref" || !in1 || in1.type !== "ref") return ERR("#VALUE!", "DATATABLE(result_cell, input_cell, values, [input_cell2, values2])");
+        const tSh = sheetFor(target.sheet, ctx.sid), i1Sh = sheetFor(in1.sheet, ctx.sid); if (!tSh || !i1Sh) return ERR("#REF!");
+        const vals1 = as2D(ev(2)).flat().filter((x) => x !== null && x !== ""); const in2 = a[3]; const vals2 = in2 ? as2D(ev(4)).flat().filter((x) => x !== null && x !== "") : null;
+        if (vals1.length * (vals2 ? vals2.length : 1) > 2500) return ERR("#VALUE!", "Data table too large (max 2,500 results)");
+        const k1 = keyOf(i1Sh.id, in1.r, in1.c); const i2Sh = in2 ? sheetFor(in2.sheet, ctx.sid) : null; const k2 = in2 ? keyOf(i2Sh.id, in2.r, in2.c) : null;
+        const run = (x, y) => { const ov = new Map(overrides || []); ov.set(k1, String(x)); if (k2) ov.set(k2, String(y)); DT_DEPTH++; try { const v = createEngine(wb, ov).sheetValue(tSh.id, target.r, target.c); return isArr(v) ? v[0][0] : v; } finally { DT_DEPTH--; } };
+        if (!vals2) return vals1.map((x) => [x, run(x)]);
+        return [["", ...vals2], ...vals1.map((x) => [x, ...vals2.map((y) => run(x, y))])];
+      }
+      case "PY": {
+        const code = toStr(ev(0)); const refs = [...code.matchAll(/xl\(\s*["']([^"']+)["']/g)].map((m) => m[1]);
+        const inputs = {}; for (const ref of refs) { const ast = parseCached(ref); const v = ast.type === "perr" ? ast.err : evalNode(ast, ctx); if (isErr(v)) return v; inputs[ref] = as2D(v).map((row) => row.map((x) => (isSpark(x) ? null : x))); }
+        const key = code + "\u0001" + JSON.stringify(inputs); const st = PYBRIDGE.get(key);
+        if (!st) { PYBRIDGE.request(key, code, inputs); return ERR("#BUSY!", "Python is running"); }
+        if (st.state === "running") return ERR("#BUSY!", "Python is running");
+        if (st.state === "error") return ERR("#PYTHON!", st.msg);
+        return st.value;
+      }
+      default: return ERR("#NAME?");
+    }
+  }
   function callFn(node, ctx) {
     const name = node.name;
+    if (ENGINE_FNS.has(name)) return engineFn(name, node, ctx);
+    if (!FUNCS[name] && !LAZY.has(name)) {
+      const lname = name.toLowerCase();
+      let fv = ctx.scope && ctx.scope.get(lname);
+      if (!fv) { const key = Object.keys(names).find((n) => n.toLowerCase() === lname); if (key && names[key].formula) fv = resolveName(key, ctx); }
+      if (isLambda(fv)) return applyFn(fv, node.args.map((x) => (x.type === "empty" ? null : evalNode(x, ctx))), ctx);
+      if (isErr(fv)) return fv;
+    }
     if (LAZY.has(name)) {
       const a = node.args;
       if (name === "IF") {
@@ -831,6 +1087,8 @@ function collectRefs(ast, out) {
     case "ref": out.push({ sheet: ast.sheet, r1: ast.r, c1: ast.c, r2: ast.r, c2: ast.c }); break;
     case "range": out.push({ sheet: ast.sheet, r1: ast.r1, c1: ast.c1, r2: ast.r2, c2: ast.c2 }); break;
     case "name": out.push({ name: ast.name }); break;
+    case "sref": out.push({ sref: ast }); break;
+    case "invoke": collectRefs(ast.fn, out); ast.args.forEach((a) => collectRefs(a, out)); break;
     case "bin": collectRefs(ast.l, out); collectRefs(ast.r, out); break;
     case "un": case "pct": collectRefs(ast.a, out); break;
     case "call": ast.args.forEach((a) => collectRefs(a, out)); break;
@@ -845,9 +1103,12 @@ function resolvedRefs(wb, sid, raw) {
   const byName = new Map(wb.sheets.map((s) => [s.name.toLowerCase(), s.id]));
   const out = [];
   for (const ref of collectRefs(ast, [])) {
-    if (ref.name) {
+    if (ref.sref) {
+      let hit = null; for (const sh of wb.sheets) for (const t of sh.tables || []) { if (ref.sref.table ? t.name.toLowerCase() === ref.sref.table.toLowerCase() : sh.id === sid) { const g = parseRangeA1(t.range); if (g) hit = { sid: sh.id, ...g, viaName: t.name }; } }
+      if (hit) out.push(hit);
+    } else if (ref.name) {
       const key = Object.keys(wb.names || {}).find((n) => n.toLowerCase() === ref.name.toLowerCase());
-      if (key) { const d = wb.names[key]; const g = parseRangeA1(d.ref); if (g) out.push({ sid: d.sheet, ...g, viaName: key }); }
+      if (key && wb.names[key].ref) { const d = wb.names[key]; const g = parseRangeA1(d.ref); if (g) out.push({ sid: d.sheet, ...g, viaName: key }); }
     } else {
       const s = ref.sheet ? byName.get(ref.sheet.toLowerCase()) : sid;
       if (s) out.push({ sid: s, r1: ref.r1, c1: ref.c1, r2: ref.r2, c2: ref.c2 });
@@ -922,6 +1183,18 @@ function formatValue(v, fmt, dec) {
     }
   }
   return String(v);
+}
+/* Custom number formats: "pos;neg;zero;text" with [Red]/[Green]/[Blue] colours */
+function formatCustom(v, code) {
+  if (v === null || v === undefined) return { t: "" };
+  if (isErr(v)) return { t: v.err }; if (typeof v === "boolean") return { t: v ? "TRUE" : "FALSE" };
+  const secs = []; let cur = ""; let q = false; for (const ch of String(code)) { if (ch === '"') q = !q; if (ch === ";" && !q) { secs.push(cur); cur = ""; } else cur += ch; } secs.push(cur);
+  let sec; let num = v;
+  if (typeof v !== "number") { const tsec = secs[3]; if (!tsec) return { t: String(v) }; sec = tsec; const cm = /\[(Red|Green|Blue|Black|Magenta|Cyan|Yellow|White)\]/i.exec(sec); return { t: sec.replace(/\[[^\]]*\]/g, "").replace(/"/g, "").replace("@", String(v)), color: cm ? cm[1].toLowerCase() : null }; }
+  if (v < 0 && secs[1] !== undefined) { sec = secs[1]; num = Math.abs(v); } else if (v === 0 && secs[2] !== undefined) sec = secs[2]; else sec = secs[0];
+  const cm = /\[(Red|Green|Blue|Black|Magenta|Cyan|Yellow|White)\]/i.exec(sec); const body = sec.replace(/\[[^\]]*\]/g, "");
+  let t; if (!/[0#?dmyhs]/i.test(body.replace(/"[^"]*"/g, ""))) t = body.replace(/"/g, ""); else { t = textFormat(num, body); if (isErr(t)) t = String(v); }
+  return { t: String(t), color: cm ? cm[1].toLowerCase() : null };
 }
 const plainNumber = (v) => (typeof v === "number" ? String(+v.toPrecision(12)) : toStr(v));
 
@@ -1126,15 +1399,37 @@ function makeStarterWorkbook() {
     pages: { "k:Raise weekend BAR by 8%": { body: "## Why\nWeekend pickup at Juhu is 12 points ahead of last year while BAR is flat.\n\n## Plan\n[x] Pull comp-set weekend rates\n[x] Check last 4 weekends' pickup\n[ ] Push +8% on Fri–Sat BAR in the channel manager\n[ ] Review pickup after 7 days\n\n> Owner: Revenue Manager. Revert if weekend pickup slows below last year.", ts: 0 } },
     automations: [{ id: "au1", on: true, when: { c: 3, op: "becomes", value: "Done" }, then: [{ type: "set", c: 8, value: "TRUE" }, { type: "set", c: 9, value: "today" }, { type: "notify", value: "Marked done. Completed date stamped." }] }],
   };
+  // Daily Occupancy: 120 days of sample portfolio occupancy for Forecast Sheet, Python and QUERY demos
+  const dd = {}; const DH = { b: 1, bg: "head" };
+  ["Date", "Occupancy %", "Rooms Sold", "ADR (₹)", "Room Revenue (₹)"].forEach((h, c) => setCell(dd, A(0, c), h, DH));
+  const d0 = parseDateText("2026-08-01"); let seed = 7; const rnd = () => { seed = (seed * 9301 + 49297) % 233280; return seed / 233280; };
+  for (let i = 0; i < 120; i++) {
+    const d = d0 + i; const w = ymd(d).w; const weekend = w === 5 || w === 6; const trend = 0.58 + i * 0.0013; const occ = Math.min(0.97, trend + (weekend ? 0.16 : 0) + (rnd() - 0.5) * 0.06);
+    const sold = Math.round(500 * occ); const adr = Math.round(7600 + (weekend ? 1400 : 0) + i * 6 + (rnd() - 0.5) * 500); const r = i + 1;
+    setCell(dd, A(r, 0), String(d), { fmt: "date" }); setCell(dd, A(r, 1), String(+occ.toFixed(4)), { fmt: "pct" }); setCell(dd, A(r, 2), String(sold)); setCell(dd, A(r, 3), String(adr), { fmt: "inr" }); setCell(dd, A(r, 4), `=C${r + 1}*D${r + 1}`, { fmt: "inr" });
+  }
+  setCell(dd, "G1", "Average occupancy by weekday (GROUPBY)", DH); setCell(dd, "H1", "", DH);
+  setCell(dd, "G2", '=GROUPBY(TEXT(A2:A121,"ddd"),B2:B121,AVERAGE,0,0,-2)');
+  setCell(dd, "G11", "Best 5 days by revenue (QUERY)", DH); setCell(dd, "H11", "", DH);
+  setCell(dd, "G12", '=QUERY(A1:E121,"select A, E order by E desc limit 5")');
+  setCell(dd, "G19", "Detected seasonality", DH); setCell(dd, "G20", "=FORECAST.ETS.SEASONALITY(B2:B121,A2:A121)");
+  setCell(dd, "G22", "RevPAR via your LAMBDA", DH); setCell(dd, "G23", "=REVPAR(AVERAGE(D2:D121),AVERAGE(B2:B121))", { fmt: "inr" });
+  for (let r = 2; r <= 9; r++) { setCell(dd, "H" + r, "", { fmt: "pct" }); }
+  for (let r = 13; r <= 17; r++) { setCell(dd, "G" + r, "", { fmt: "date" }); setCell(dd, "H" + r, "", { fmt: "inr" }); }
+  const s4 = { id: "s_daily", name: "Daily Occupancy", cells: dd, notes: { G2: { t: "Excel 2024 GROUPBY: one formula builds a summary table that spills.", ts: 0 } }, colW: { 0: 110, 1: 110, 2: 96, 3: 100, 4: 140, 6: 210, 7: 120 }, rowH: {}, rows: 1000, cols: 26, freezeRow: true, freezeCol: false, freezeRows: 1, freezeCols: 0,
+    cf: [{ id: "cfd", range: "B2:B121", type: "heat", color: "emerald" }], validation: {}, sliders: {}, filter: null, charts: [{ id: "chd", type: "line", range: "A1:B121", title: "Occupancy % (daily)", show: null }], views: [], pages: {}, automations: [], tables: [{ name: "Daily", range: "A1:E121", totals: false, banded: true, slicers: [] }], merges: [], hiddenRows: [], hiddenCols: [], groups: [] };
+  s2.protect = [{ id: "pr1", range: "B4", note: "OTA commission — owner only" }, { id: "pr2", range: "B6", note: "Days in month — owner only" }];
+  s1.tables = [{ name: "Hotels", range: "A1:T11", totals: false, banded: false, slicers: [2, 11] }];
+  s3.tables = [{ name: "Actions", range: "A1:J9", totals: false, banded: true, slicers: [2, 6] }];
   s1.views = [{ id: "v_pboard", type: "board", name: "Status board", groupBy: 11, title: 1, fields: [2, 4, 5, 10] }, { id: "v_pgal", type: "gallery", name: "Gallery", title: 1, fields: [2, 3, 4, 7, 10, 11] }];
   return {
-    version: 2, title: "HM Portfolio Workbook — Nov 2026", sheets: [s1, s2, s3], activeSheet: s1.id,
-    names: { OTACommission: { sheet: s2.id, ref: "B4" }, TargetOcc: { sheet: s2.id, ref: "B5" }, DaysInMonth: { sheet: s2.id, ref: "B6" } },
+    version: 2, title: "HM Portfolio Workbook — Nov 2026", sheets: [s1, s2, s3, s4], activeSheet: s1.id, scenarios: [], macros: [],
+    names: { OTACommission: { sheet: s2.id, ref: "B4" }, TargetOcc: { sheet: s2.id, ref: "B5" }, DaysInMonth: { sheet: s2.id, ref: "B6" }, REVPAR: { formula: "=LAMBDA(arr, occ, arr * occ)", desc: "RevPAR = ARR × Occupancy %" }, NETREV: { formula: "=LAMBDA(gross, share, gross - gross * share * OTACommission)", desc: "Net revenue after OTA commission" } },
     snapshots: [], log: [],
   };
 }
-function makeBlankSheet(name) { return { id: "s_" + uid(), name, cells: {}, notes: {}, views: [], activeView: "grid", pages: {}, automations: [], colW: {}, rowH: {}, rows: 1000, cols: 26, freezeRow: false, freezeCol: false, cf: [], validation: {}, sliders: {}, filter: null, charts: [] }; }
-function makeBlankWorkbook() { const s = makeBlankSheet("Sheet1"); return { version: 2, title: "Untitled Workbook", sheets: [s], activeSheet: s.id, names: {}, snapshots: [], log: [] }; }
+function makeBlankSheet(name) { return { id: "s_" + uid(), name, cells: {}, notes: {}, views: [], activeView: "grid", pages: {}, automations: [], tables: [], merges: [], hiddenRows: [], hiddenCols: [], groups: [], protect: [], comments: {}, colW: {}, rowH: {}, rows: 1000, cols: 26, freezeRow: false, freezeCol: false, cf: [], validation: {}, sliders: {}, filter: null, charts: [] }; }
+function makeBlankWorkbook() { const s = makeBlankSheet("Sheet1"); return { version: 2, title: "Untitled Workbook", sheets: [s], activeSheet: s.id, names: {}, snapshots: [], log: [], scenarios: [], macros: [] }; }
 
 const LS = {
   get(k, d) { try { const v = window.localStorage.getItem(k); return v === null ? d : JSON.parse(v); } catch (e) { return d; } },
@@ -1143,8 +1438,8 @@ const LS = {
 };
 function validWorkbook(w) { return w && Array.isArray(w.sheets) && w.sheets.length && w.sheets.every((s) => s && s.id && s.name && s.cells && typeof s.cells === "object"); }
 function normalizeWorkbook(w) {
-  const out = { version: 2, title: w.title || "Untitled Workbook", names: w.names || {}, snapshots: Array.isArray(w.snapshots) ? w.snapshots : [], log: Array.isArray(w.log) ? w.log.slice(-500) : [], activeSheet: w.activeSheet };
-  out.sheets = w.sheets.map((s) => { const o = { colW: {}, rowH: {}, rows: 1000, cols: 26, freezeRow: false, freezeCol: false, cf: [], validation: {}, sliders: {}, notes: {}, filter: null, charts: [], views: [], activeView: "grid", pages: {}, automations: [], ...s }; o.rows = Math.max(o.rows || 0, 1000); if (!o.notes) o.notes = {}; return o; });
+  const out = { version: 2, title: w.title || "Untitled Workbook", names: w.names || {}, snapshots: Array.isArray(w.snapshots) ? w.snapshots : [], log: Array.isArray(w.log) ? w.log.slice(-500) : [], scenarios: Array.isArray(w.scenarios) ? w.scenarios : [], macros: Array.isArray(w.macros) ? w.macros : [], activeSheet: w.activeSheet };
+  out.sheets = w.sheets.map((s) => { const o = { colW: {}, rowH: {}, rows: 1000, cols: 26, freezeRow: false, freezeCol: false, cf: [], validation: {}, sliders: {}, notes: {}, filter: null, charts: [], views: [], activeView: "grid", pages: {}, automations: [], tables: [], merges: [], hiddenRows: [], hiddenCols: [], groups: [], protect: [], comments: {}, ...s }; o.rows = Math.max(o.rows || 0, 1000); if (!o.notes) o.notes = {}; return o; });
   if (!out.sheets.find((s) => s.id === out.activeSheet)) out.activeSheet = out.sheets[0].id;
   return out;
 }
@@ -1225,6 +1520,31 @@ const ACTIONS = [
   { id: "form", group: "Workspace", label: "New entry form", kw: ["form", "new entry", "add record", "add row"], hi: ["form bharo", "naya entry", "nayi entry", "record jodo"] },
   { id: "automations", group: "Workspace", label: "Automations", kw: ["automation", "rules", "when then", "trigger"], hi: ["apne aap", "automation banao", "niyam"] },
   { id: "aifill", group: "Workspace", label: "AI autofill a column", kw: ["ai autofill", "ai column", "fill with ai", "generate column"], hi: ["ai se bharo", "ai column", "ai likho"] },
+  // excel-class tools
+  { id: "table:create", group: "Excel", label: "Format as table (Excel Table)", kw: ["table", "format as table", "excel table", "structured reference"], hi: ["table banao", "table format"] },
+  { id: "fmt:custom", group: "Excel", label: "Custom number format…", kw: ["custom format", "number format", "format code"], hi: ["format badlo", "number format"] },
+  { id: "merge", group: "Excel", label: "Merge & centre", kw: ["merge", "merge cells", "merge and center"], hi: ["jodo cells", "merge karo"] },
+  { id: "borders", group: "Excel", label: "All borders", kw: ["borders", "border", "gridlines"], hi: ["border lagao", "line lagao"] },
+  { id: "wrap", group: "Excel", label: "Wrap text", kw: ["wrap", "wrap text", "multi line"], hi: ["text lapeto", "line todo"] },
+  { id: "hide:rows", group: "Excel", label: "Hide selected rows", kw: ["hide rows"], hi: ["rows chupao", "line chupao"] },
+  { id: "hide:cols", group: "Excel", label: "Hide selected columns", kw: ["hide columns"], hi: ["column chupao"] },
+  { id: "unhide", group: "Excel", label: "Unhide all rows and columns", kw: ["unhide", "show all"], hi: ["sab dikhao wapas"] },
+  { id: "group:rows", group: "Excel", label: "Group / ungroup rows (outline)", kw: ["group rows", "outline", "collapse"], hi: ["group karo", "samet do"] },
+  { id: "freeze:here", group: "Excel", label: "Freeze panes at this cell", kw: ["freeze panes", "freeze here"], hi: ["yahan lock karo"] },
+  { id: "zoom:in", group: "View", label: "Zoom in", kw: ["zoom in", "bigger"], hi: ["bada karo"] },
+  { id: "zoom:out", group: "View", label: "Zoom out", kw: ["zoom out", "smaller"], hi: ["chhota karo"] },
+  { id: "names", group: "Excel", label: "Name Manager — LAMBDA functions and named formulas", kw: ["name manager", "lambda", "custom function", "named range"], hi: ["apna function", "naam do"] },
+  { id: "forecast", group: "Excel", label: "Forecast Sheet (FORECAST.ETS)", kw: ["forecast", "forecast sheet", "predict", "trend"], hi: ["anumaan", "aage ka andaza", "forecast banao"] },
+  { id: "solver", group: "Excel", label: "Solver — optimise several inputs", kw: ["solver", "optimize", "optimise", "maximize", "minimize"], hi: ["sabse accha nikalo", "optimize karo"] },
+  { id: "datatable", group: "Excel", label: "What-If Data Table", kw: ["data table", "sensitivity", "what if table"], hi: ["agar table", "sensitivity table"] },
+  { id: "scenarios", group: "Excel", label: "Scenario Manager", kw: ["scenario", "scenario manager", "best case", "worst case"], hi: ["scenario banao", "halaat"] },
+  { id: "transform", group: "Excel", label: "Transform data (Power Query)", kw: ["power query", "transform", "clean data", "unpivot", "merge tables"], hi: ["data saaf karo", "query banao"] },
+  { id: "query:refresh", group: "Excel", label: "Refresh query", kw: ["refresh query", "reload data"], hi: ["query taaza karo"] },
+  { id: "flashfill", group: "Excel", label: "Flash Fill (Ctrl+E)", kw: ["flash fill", "fill by example", "pattern"], hi: ["udaharan se bharo", "pattern se bharo"] },
+  { id: "python", group: "Excel", label: "Python in a cell (pandas)", kw: ["python", "pandas", "py", "script"], hi: ["python chalao"] },
+  { id: "macros", group: "Team", label: "Macros — record and replay steps", kw: ["macro", "record macro", "automate steps", "script"], hi: ["macro banao", "record karo"] },
+  { id: "comments", group: "Team", label: "Comments and @mentions", kw: ["comment", "mention", "discuss", "thread"], hi: ["comment karo", "baat karo"] },
+  { id: "protect", group: "Team", label: "Lock cells (protected range)", kw: ["protect", "lock", "lock cells", "protected range"], hi: ["lock karo", "taala lagao"] },
   // power features
   { id: "slider", group: "Power", label: "Convert cell to Live What-If Slider…", kw: ["slider", "what if", "scenario", "live slider"], hi: ["slider banao", "agar to", "kya hoga agar", "what if karo"] },
   { id: "whatif", group: "Power", label: "What-If sliders panel", kw: ["what if panel", "scenario panel", "sliders"], hi: ["sab slider dikhao", "scenario dikhao"] },
@@ -1258,11 +1578,11 @@ function phraseScore(query, phrase) {
   const avg = total / qt.length; const coverage = Math.min(1, qt.length / pt.length);
   return avg * (0.85 + 0.15 * coverage);
 }
-function searchActions(query, customWords) {
-  const q = norm(query);
-  if (!q) return ACTIONS.filter((a) => ["Power", "Insights"].includes(a.group) || a.id === "fn:SUM").map((a) => ({ a, score: 1, via: "" }));
+function searchActions(query, customWords, extra) {
+  const q = norm(query); const ACTS = extra && extra.length ? [...ACTIONS, ...extra] : ACTIONS;
+  if (!q) return ACTS.filter((a) => ["Power", "Insights"].includes(a.group) || a.id === "fn:SUM").map((a) => ({ a, score: 1, via: "" }));
   const res = [];
-  for (const a of ACTIONS) {
+  for (const a of ACTS) {
     let best = phraseScore(q, a.label); let via = "";
     for (const k of a.kw) { const s = phraseScore(q, k); if (s > best) { best = s; via = ""; } }
     for (const h of a.hi) { const s = phraseScore(q, h) + 0.02; if (s > best) { best = s; via = h; } }
@@ -1763,6 +2083,11 @@ function structuralChange(wb, sid, axis, at, count) {
     if (filter && axis === "col") { const nc = moveIdx(filter.c); filter = nc === null ? null : { ...filter, c: nc }; }
     return {
       ...sh, cells, filter, validation: remap(sh.validation), sliders: remap(sh.sliders), notes: remap(sh.notes),
+      tables: (sh.tables || []).map((t) => ({ ...t, range: adjRange(t.range), slicers: axis === "col" ? (t.slicers || []).map(moveIdx).filter((n) => n !== null) : t.slicers })).filter((t) => t.range),
+      merges: (sh.merges || []).map(adjRange).filter(Boolean),
+      hiddenRows: axis === "row" ? (sh.hiddenRows || []).map(moveIdx).filter((n) => n !== null) : sh.hiddenRows,
+      hiddenCols: axis === "col" ? (sh.hiddenCols || []).map(moveIdx).filter((n) => n !== null) : sh.hiddenCols,
+      groups: axis === "row" ? (sh.groups || []).map((g) => { const a = adjRange(A(g.r1, 0) + ":" + A(g.r2, 0)); const p = a && parseRangeA1(a); return p ? { ...g, r1: p.r1, r2: p.r2 } : null; }).filter(Boolean) : sh.groups,
       views: axis === "col" ? (sh.views || []).map((v) => { const o = { ...v }; for (const k of ["title", "groupBy", "date", "start", "end", "colorBy"]) if (typeof o[k] === "number" && o[k] >= 0) { const n = moveIdx(o[k]); o[k] = n === null ? -1 : n; } o.fields = (o.fields || []).map(moveIdx).filter((n) => n !== null); return o; }) : sh.views,
       automations: axis === "col" ? (sh.automations || []).map((a) => ({ ...a, when: { ...a.when, c: moveIdx(a.when.c) ?? -1 }, then: a.then.map((t) => (t.c === undefined ? t : { ...t, c: moveIdx(t.c) ?? -1 })) })) : sh.automations,
       cf: (sh.cf || []).map((r) => ({ ...r, range: adjRange(r.range) })).filter((r) => r.range),
@@ -1900,7 +2225,7 @@ function splitColumn(sheet, g, c, delim) {
 const ROWHDR = 46; const COLHDR = 24; const DEFAULT_W = 100; const DEFAULT_H = 26;
 const TEXT_COLORS = {
   muted: "text-slate-500 dark:text-slate-400", red: "text-rose-600 dark:text-rose-400", green: "text-emerald-700 dark:text-emerald-400",
-  amber: "text-amber-700 dark:text-amber-400", blue: "text-sky-700 dark:text-sky-400", purple: "text-violet-700 dark:text-violet-400", slate: "text-slate-900 dark:text-slate-100",
+  amber: "text-amber-700 dark:text-amber-400", blue: "text-sky-700 dark:text-sky-400", black: "text-slate-900 dark:text-slate-100", magenta: "text-fuchsia-600 dark:text-fuchsia-400", cyan: "text-cyan-600 dark:text-cyan-400", yellow: "text-yellow-600 dark:text-yellow-400", white: "text-white", purple: "text-violet-700 dark:text-violet-400", slate: "text-slate-900 dark:text-slate-100",
 };
 const FILLS = {
   head: "bg-slate-100 dark:bg-slate-800", total: "bg-amber-50 dark:bg-[#2a2416]", input: "bg-sky-50 dark:bg-[#11263a]", gold: "bg-amber-100 dark:bg-[#3a2f15]",
@@ -1983,10 +2308,11 @@ function Sparkline({ data, kind, w = 110, h = 18, color = "#c39a3e" }) {
 
 /* ---------- grid cell ---------- */
 const Cell = memo(function Cell(p) {
-  const { r, c, text, al, b, i, tc, fill, big, type, num, bool, spark, sparkKind, cfBg, cfBar, cfBarColor, selMask, active, hlColor, hlMask, xr, diff, tip, dd, handle, editor, stickyTop, stickyLeft, z, err, slider, api, w, note, peer } = p;
+  const { r, c, text, al, b, i, tc, fill, big, type, num, bool, spark, sparkKind, cfBg, cfBar, cfBarColor, selMask, active, hlColor, hlMask, xr, diff, tip, dd, handle, editor, stickyTop, stickyLeft, z, err, slider, api, w, note, peer, cs, rs, bord, wrap, tbl, tf, cmt, lock } = p;
   const shadows = [];
   if (hlColor) { if (hlMask & 2) shadows.push(`inset 0 2px 0 ${hlColor}`); if (hlMask & 4) shadows.push(`inset -2px 0 0 ${hlColor}`); if (hlMask & 8) shadows.push(`inset 0 -2px 0 ${hlColor}`); if (hlMask & 16) shadows.push(`inset 2px 0 0 ${hlColor}`); }
   if (selMask && !active) { const sc = "#c39a3e"; if (selMask & 2) shadows.push(`inset 0 2px 0 ${sc}`); if (selMask & 4) shadows.push(`inset -2px 0 0 ${sc}`); if (selMask & 8) shadows.push(`inset 0 -2px 0 ${sc}`); if (selMask & 16) shadows.push(`inset 2px 0 0 ${sc}`); }
+  if (bord) { const bw = (k) => (k === 2 ? 2 : 1); const t = bord & 3, rr = (bord >> 2) & 3, bb = (bord >> 4) & 3, l = (bord >> 6) & 3; if (t) shadows.push(`inset 0 ${bw(t)}px 0 ${BORDER_C}`); if (rr) shadows.push(`inset -${bw(rr)}px 0 0 ${BORDER_C}`); if (bb) shadows.push(`inset 0 -${bw(bb)}px 0 ${BORDER_C}`); if (l) shadows.push(`inset ${bw(l)}px 0 0 ${BORDER_C}`); }
   if (peer) shadows.push(`inset 0 0 0 2px ${peer.color}`);
   if (active) shadows.push("inset 0 0 0 2px #b7791f");
   const layers = [];
@@ -1998,7 +2324,8 @@ const Cell = memo(function Cell(p) {
   if (stickyTop !== null || stickyLeft !== null) { style.position = "sticky"; if (stickyTop !== null) style.top = stickyTop; if (stickyLeft !== null) style.left = stickyLeft; style.zIndex = z; }
   if (editor) { style.overflow = "visible"; style.zIndex = 60; }
   const align = al === "c" ? "justify-center text-center" : al === "r" ? "justify-end text-right" : al === "l" ? "justify-start text-left" : typeof num === "number" && !type ? "justify-end text-right" : "justify-start text-left";
-  const fillCls = fill && FILLS[fill] ? FILLS[fill] : "bg-white dark:bg-slate-900";
+  const fillCls = fill && FILLS[fill] ? FILLS[fill] : tbl === "th" ? "bg-slate-700 dark:bg-slate-700" : tbl === "band" ? "bg-slate-50 dark:bg-slate-800/60" : tbl === "tot" ? "bg-slate-100 dark:bg-slate-800" : "bg-white dark:bg-slate-900";
+  if (editor) { /* editing overlays the cell */ }
   let content;
   if (editor) content = editor;
   else if (type === "checkbox") content = (
@@ -2013,13 +2340,15 @@ const Cell = memo(function Cell(p) {
       <span className="shrink-0 text-right text-[12px] font-semibold tabular-nums text-amber-700 dark:text-amber-300">{text}</span>
     </span>
   );
-  else content = <span className={"truncate " + (err ? "text-rose-600 dark:text-rose-400 font-semibold" : "")}>{text}</span>;
+  else content = <span className={(wrap ? "whitespace-normal break-words py-0.5 leading-[1.25] " : "truncate ") + (err ? "text-rose-600 dark:text-rose-400 font-semibold" : "")}>{text}</span>;
   return (
-    <td data-r={r} data-c={c} title={tip || undefined} style={style}
-      className={"relative border-b border-r border-slate-200 dark:border-slate-700/80 px-1.5 text-[13px] leading-none whitespace-nowrap overflow-hidden select-none " + fillCls + " " + (tc && TEXT_COLORS[tc] ? TEXT_COLORS[tc] : "text-slate-800 dark:text-slate-100") + (b ? " font-semibold" : "") + (i ? " italic" : "") + (big ? " text-[16px] font-display font-bold" : "")}>
+    <td data-r={r} data-c={c} title={tip || undefined} style={style} colSpan={cs > 1 ? cs : undefined} rowSpan={rs > 1 ? rs : undefined}
+      className={"relative border-b border-r border-slate-200 dark:border-slate-700/80 px-1.5 text-[13px] leading-none overflow-hidden select-none " + (wrap ? "whitespace-normal align-top " : "whitespace-nowrap ") + fillCls + " " + (tc && TEXT_COLORS[tc] ? TEXT_COLORS[tc] : tbl === "th" ? "text-white" : "text-slate-800 dark:text-slate-100") + (b ? " font-semibold" : "") + (i ? " italic" : "") + (big ? " text-[16px] font-display font-bold" : "")}>
       {cfBar ? <span className="pointer-events-none absolute inset-y-[4px] left-0 rounded-r-sm" style={{ width: (cfBar * 100).toFixed(1) + "%", background: cfBarColor }} /> : null}
-      <span className={"relative flex h-full items-center gap-1 " + align}>{content}{dd && !editor ? <span data-act="dd" className="ml-auto shrink-0 cursor-pointer rounded p-[1px] text-slate-400 hover:bg-slate-200 hover:text-slate-700 dark:hover:bg-slate-700"><ChevronDown size={12} /></span> : null}</span>
+      <span className={"relative flex h-full gap-1 " + (wrap ? "items-start pt-1 " : "items-center ") + align}>{content}{tf ? <span data-act="tf" title="Filter and sort" className={"ml-auto shrink-0 cursor-pointer rounded p-[1px] " + (tf === 2 ? "bg-amber-400 text-slate-900" : "text-slate-300 hover:bg-slate-600 hover:text-white")}><Filter size={11} /></span> : null}{dd && !editor ? <span data-act="dd" className="ml-auto shrink-0 cursor-pointer rounded p-[1px] text-slate-400 hover:bg-slate-200 hover:text-slate-700 dark:hover:bg-slate-700"><ChevronDown size={12} /></span> : null}</span>
       {peer ? <span title={peer.name + (peer.editing ? " is editing" : " is here")} className="absolute right-0 top-0 z-[5] rounded-bl px-1 text-[9px] font-bold leading-[12px] text-white" style={{ background: peer.color }}>{peer.label}{peer.editing ? "…" : ""}</span> : null}
+      {cmt ? <span aria-hidden="true" className={"pointer-events-none absolute left-0 top-0 h-0 w-0 border-r-[7px] border-t-[7px] border-r-transparent " + (cmt === 2 ? "border-t-violet-500" : "border-t-slate-400")} /> : null}
+      {lock ? <Lock size={9} aria-hidden="true" className="pointer-events-none absolute bottom-[2px] right-[2px] text-slate-400" /> : null}
       {note ? <span aria-hidden="true" className="pointer-events-none absolute right-0 top-0 h-0 w-0 border-l-[7px] border-t-[7px] border-l-transparent border-t-amber-500" /> : null}
       {handle ? <span data-act="fill" title="Drag to fill" className="absolute bottom-[-1px] right-[-1px] z-10 h-[8px] w-[8px] cursor-crosshair border border-white bg-amber-600 dark:border-slate-900" /> : null}
     </td>
@@ -2027,10 +2356,12 @@ const Cell = memo(function Cell(p) {
 });
 
 /* ---------- grid ---------- */
-const Grid = memo(function Grid({ peerMap, sheet, comp, sel, editing, editor, hlMap, xrMap, cfMap, diffMap, hidden, api, gridRef, scrollRef, onKeyDown, fillPreview, dark, onAddRows }) {
-  const cols = sheet.cols; const rows = sheet.rows;
+const BORDER_C = "#475569";
+const Grid = memo(function Grid({ peerMap, sheet, comp, sel, editing, editor, hlMap, xrMap, cfMap, diffMap, hidden, hiddenCols, api, gridRef, scrollRef, onKeyDown, fillPreview, dark, onAddRows, zoom, tableMap, groups, cmtMap, lockMap, valOpts }) {
+  const rows = sheet.rows;
   const colW = (c) => sheet.colW[c] || DEFAULT_W; const rowH = (r) => sheet.rowH[r] || DEFAULT_H;
-  const totalW = ROWHDR + Array.from({ length: cols }, (_, c) => colW(c)).reduce((a, b) => a + b, 0);
+  const visCols = useMemo(() => { const o = []; for (let c = 0; c < sheet.cols; c++) if (!(hiddenCols && hiddenCols.has(c))) o.push(c); return o; }, [sheet.cols, hiddenCols]);
+  const totalW = ROWHDR + visCols.reduce((a, c) => a + colW(c), 0);
   const g = { r1: Math.min(sel.ar, sel.fr), r2: Math.max(sel.ar, sel.fr), c1: Math.min(sel.ac, sel.fc), c2: Math.max(sel.ac, sel.fc) };
   const fp = fillPreview;
   const onDown = (e) => { const td = e.target.closest("td[data-r]"); if (!td) return; api.cellMouseDown(+td.dataset.r, +td.dataset.c, e); };
@@ -2038,7 +2369,8 @@ const Grid = memo(function Grid({ peerMap, sheet, comp, sel, editing, editor, hl
   const onDbl = (e) => { const td = e.target.closest("td[data-r]"); if (!td) return; api.cellDblClick(+td.dataset.r, +td.dataset.c); };
   const onCtx = (e) => { const td = e.target.closest("td[data-r]"); if (!td) return; e.preventDefault(); api.cellContext(+td.dataset.r, +td.dataset.c, e); };
   const onTouch = (e) => { const t = e.touches[0]; const el = document.elementFromPoint(t.clientX, t.clientY); const td = el && el.closest && el.closest("td[data-r]"); if (td) api.cellTouch(+td.dataset.r, +td.dataset.c); };
-  const fr = sheet.freezeRow; const fc = sheet.freezeCol;
+  const fr = sheet.freezeRows !== undefined ? sheet.freezeRows : sheet.freezeRow ? 1 : 0;
+  const fc = sheet.freezeCols !== undefined ? sheet.freezeCols : sheet.freezeCol ? 1 : 0;
   const [view, setView] = useState({ top: 0, h: 1000 });
   useEffect(() => {
     const el = scrollRef.current; if (!el) return undefined; let raf = 0;
@@ -2051,72 +2383,103 @@ const Grid = memo(function Grid({ peerMap, sheet, comp, sel, editing, editor, hl
     for (let r = 0; r < rows; r++) { if (hidden && hidden.has(r)) continue; vis.push(r); tops.push(y); y += sheet.rowH[r] || DEFAULT_H; }
     return { vis, tops, total: y };
   }, [rows, sheet.rowH, hidden]);
+  // frozen offsets
+  const frozenTop = new Map(); { let y = COLHDR; for (const r of layout.vis) { if (r >= fr) break; frozenTop.set(r, y); y += rowH(r); } }
+  const frozenLeft = new Map(); { let x = ROWHDR; for (const c of visCols) { if (c >= fc) break; frozenLeft.set(c, x); x += colW(c); } }
+  const z = zoom || 1;
+  const { vis, tops, total } = layout;
+  const nFrozen = vis.filter((r) => r < fr).length;
+  const frozenH = nFrozen ? tops[nFrozen - 1] + rowH(vis[nFrozen - 1]) : 0;
+  const lo = Math.max(0, view.top / z - COLHDR - 500), hi = view.top / z + view.h / z + 500;
+  let i0 = nFrozen, i1 = vis.length - 1;
+  { let a = nFrozen, b = vis.length - 1; while (a < b) { const m = (a + b) >> 1; if (tops[m] + rowH(vis[m]) < lo) a = m + 1; else b = m; } i0 = Math.max(nFrozen, a); }
+  { let a = i0, b = vis.length - 1; while (a < b) { const m = (a + b + 1) >> 1; if (tops[m] > hi) b = m - 1; else a = m; } i1 = a; }
+  const rendered = new Set(); for (let k = 0; k < nFrozen; k++) rendered.add(vis[k]); for (let k = i0; k <= i1 && k < vis.length; k++) rendered.add(vis[k]);
+  // merges: anchor -> spans over rendered rows / visible cols; covered cells skipped
+  const mergeInfo = useMemo(() => {
+    const anchors = new Map(); const covered = new Map();
+    for (const m of sheet.merges || []) { const mg = parseRangeA1(m); if (!mg) continue; anchors.set(A(mg.r1, mg.c1), mg); for (let r = mg.r1; r <= mg.r2; r++) for (let c = mg.c1; c <= mg.c2; c++) if (r !== mg.r1 || c !== mg.c1) covered.set(A(r, c), A(mg.r1, mg.c1)); }
+    return { anchors, covered };
+  }, [sheet.merges]);
+  const groupAt = useMemo(() => { const m = new Map(); (groups || []).forEach((gr, i) => { for (let r = gr.r1; r <= gr.r2; r++) m.set(r, { gr, i, first: r === gr.r1, last: r === gr.r2 }); }); return m; }, [groups]);
+  const toggleAt = useMemo(() => { const m = new Map(); (groups || []).forEach((gr, i) => { if (gr.collapsed) m.set(gr.r1 > 0 ? gr.r1 - 1 : gr.r2 + 1, i); }); return m; }, [groups]);
   const renderRow = (r) => {
     const tds = [];
     const rowSel = r >= g.r1 && r <= g.r2;
+    const isFr = frozenTop.has(r); const ga = groupAt.get(r); const tg = toggleAt.get(r);
     tds.push(
-      <th key="h" data-row={r} onMouseDown={(e) => api.rowHeaderDown(r, e)} style={{ position: "sticky", left: 0, zIndex: fr && r === 0 ? 34 : 20, top: fr && r === 0 ? COLHDR : undefined }}
+      <th key="h" data-row={r} onMouseDown={(e) => api.rowHeaderDown(r, e)} style={{ position: "sticky", left: 0, zIndex: isFr ? 34 : 20, top: isFr ? frozenTop.get(r) : undefined, boxShadow: ga ? "inset 3px 0 0 #c39a3e" : undefined }}
         className={"relative border-b border-r border-slate-200 dark:border-slate-700 text-[11px] font-medium tabular-nums select-none " + (rowSel ? "bg-amber-100 text-amber-900 dark:bg-amber-900/40 dark:text-amber-200" : "bg-slate-50 text-slate-500 dark:bg-slate-950 dark:text-slate-400")}>
+        {ga && ga.first ? <button type="button" aria-label="Collapse group" onMouseDown={(e) => { e.stopPropagation(); api.toggleGroup(ga.i); }} className="absolute left-[3px] top-1/2 z-10 flex h-3.5 w-3.5 -translate-y-1/2 items-center justify-center rounded-sm border border-amber-500 bg-white text-[10px] leading-none text-amber-700 dark:bg-slate-900">−</button> : null}
+        {tg !== undefined ? <button type="button" aria-label="Expand group" onMouseDown={(e) => { e.stopPropagation(); api.toggleGroup(tg); }} className="absolute left-[3px] top-1/2 z-10 flex h-3.5 w-3.5 -translate-y-1/2 items-center justify-center rounded-sm border border-amber-500 bg-amber-500 text-[10px] leading-none text-white">+</button> : null}
         {r + 1}
-        <span onMouseDown={(e) => { e.stopPropagation(); api.rowResizeStart(r, e); }} className="absolute bottom-[-3px] left-0 right-0 z-10 h-[6px] cursor-row-resize" />
+        <span onMouseDown={(e) => { e.stopPropagation(); api.rowResizeStart(r, e); }} onDoubleClick={(e) => { e.stopPropagation(); api.autoFitRow(r); }} className="absolute bottom-[-3px] left-0 right-0 z-10 h-[6px] cursor-row-resize" />
       </th>
     );
-    for (let c = 0; c < cols; c++) {
-      const addr = A(r, c); const cell = sheet.cells[addr]; const s = (cell && cell.s) || {};
+    for (const c of visCols) {
+      const addr = A(r, c);
+      const cov = mergeInfo.covered.get(addr);
+      if (cov) { const ap = parseA1(cov); if (rendered.has(ap.r) && !(hidden && hidden.has(ap.r))) continue; }
+      const mg = mergeInfo.anchors.get(addr);
+      let cs = 1, rs = 1; if (mg) { cs = 0; for (let cc = mg.c1; cc <= mg.c2; cc++) if (!(hiddenCols && hiddenCols.has(cc))) cs++; rs = 0; for (let rr = mg.r1; rr <= mg.r2; rr++) if (rendered.has(rr)) rs++; }
+      const cell = sheet.cells[addr]; const s = (cell && cell.s) || {};
       const val = comp.values.get(addr); const v = val === undefined ? null : val;
       const raw = cell ? cell.v : undefined;
       let fmt = s.fmt; if (!fmt && typeof raw === "string" && DATE_FN_RE.test(raw)) fmt = "date";
+      let text, nfColor = null; if (isSpark(v)) text = ""; else if (s.nf) { const fcx = formatCustom(v, s.nf); text = fcx.t; nfColor = fcx.color; } else text = formatValue(v, fmt, s.dec);
       const inSel = rowSel && c >= g.c1 && c <= g.c2;
       let selMask = 0; if (inSel) selMask = 1 | (r === g.r1 ? 2 : 0) | (c === g.c2 ? 4 : 0) | (r === g.r2 ? 8 : 0) | (c === g.c1 ? 16 : 0);
       const isActive = r === sel.ar && c === sel.ac;
       let hl = hlMap && hlMap.get(addr);
       if (fp && r >= fp.r1 && r <= fp.r2 && c >= fp.c1 && c <= fp.c2) hl = { color: "#64748b", mask: (r === fp.r1 ? 2 : 0) | (c === fp.c2 ? 4 : 0) | (r === fp.r2 ? 8 : 0) | (c === fp.c1 ? 16 : 0) };
       const cf = cfMap && cfMap.get(addr); const df = diffMap && diffMap.get(addr); const nt = sheet.notes && sheet.notes[addr];
-      const stickyTop = fr && r === 0 ? COLHDR : null; const stickyLeft = fc && c === 0 ? ROWHDR : null;
+      const stickyTop = frozenTop.has(r) ? frozenTop.get(r) : null; const stickyLeft = frozenLeft.has(c) ? frozenLeft.get(c) : null;
       const type = s.type || (sheet.sliders && sheet.sliders[addr] ? "slider" : null);
       const isEditing = editing && editing.r === r && editing.c === c;
+      const tb = tableMap ? tableMap.get(addr) : null;
+      const bord = (s.bt || 0) | ((s.br || 0) << 2) | ((s.bb || 0) << 4) | ((s.bl || 0) << 6);
+      const cm = cmtMap ? cmtMap.get(addr) : null;
+      const hasDd = !!(valOpts ? valOpts(addr) : sheet.validation && sheet.validation[addr]);
       tds.push(
-        <Cell key={c} r={r} c={c} w={colW(c)} api={api}
-          text={isSpark(v) ? "" : formatValue(v, fmt, s.dec)} al={s.al || null} b={!!s.b} i={!!s.i} tc={s.c || null} fill={s.bg || null} big={s.size === "lg"}
+        <Cell key={c} r={r} c={c} w={mg ? 0 : colW(c)} api={api} cs={cs} rs={rs}
+          text={text} al={s.al || (mg ? "c" : null)} b={!!s.b || (tb && tb.k === "th")} i={!!s.i} tc={nfColor || s.c || null} fill={s.bg || null} big={s.size === "lg"}
           type={type === "slider" ? null : type} slider={type === "slider" ? sheet.sliders[addr] : null}
           num={typeof v === "number" ? v : null} bool={v === true || (typeof v === "string" && v.toUpperCase() === "TRUE")}
           spark={isSpark(v) ? v.spark : null} sparkKind={isSpark(v) ? v.kind : null}
           cfBg={cf ? cf.bg || null : null} cfBar={cf ? cf.bar || 0 : 0} cfBarColor={cf ? cf.barColor || null : null}
           selMask={selMask} active={isActive} hlColor={hl ? hl.color : null} hlMask={hl ? hl.mask : 0}
           xr={xrMap ? xrMap.get(addr) || null : null} diff={df ? df.kind : null}
-          peer={peerMap ? peerMap.get(addr) || null : null} note={!!nt} tip={df ? `${df.kind === "add" ? "Added" : df.kind === "clear" ? "Cleared" : "Edited"}\nBefore: ${df.before === "" ? "(blank)" : df.before}\nNow: ${df.after === "" ? "(blank)" : df.after}` : isErr(v) && v.msg ? v.err + " — " + v.msg : nt ? "Note: " + nt.t : null}
-          dd={!!(sheet.validation && sheet.validation[addr])} handle={r === g.r2 && c === g.c2 && !editing}
-          editor={isEditing ? editor : null} err={isErr(v)}
+          peer={peerMap ? peerMap.get(addr) || null : null} note={!!nt} cmt={cm ? (cm.open ? 2 : 1) : 0} lock={lockMap ? !!lockMap.get(addr) : false}
+          tip={df ? `${df.kind === "add" ? "Added" : df.kind === "clear" ? "Cleared" : "Edited"}\nBefore: ${df.before === "" ? "(blank)" : df.before}\nNow: ${df.after === "" ? "(blank)" : df.after}` : isErr(v) && v.msg ? v.err + " — " + v.msg : nt ? "Note: " + nt.t : cm ? cm.tip : null}
+          dd={hasDd} handle={r === g.r2 && c === g.c2 && !editing}
+          editor={isEditing ? editor : null} err={isErr(v)} bord={bord} wrap={!!s.wrap}
+          tbl={tb && !s.bg ? tb.k : null} tf={tb && tb.k === "th" ? (tb.filtered ? 2 : 1) : 0}
           stickyTop={stickyTop} stickyLeft={stickyLeft} z={stickyTop !== null && stickyLeft !== null ? 32 : stickyTop !== null ? 26 : 18} />
       );
     }
     return <tr key={r} style={{ height: rowH(r) }}>{tds}</tr>;
   };
-  const { vis, tops, total } = layout;
-  const lo = Math.max(0, view.top - COLHDR - 500), hi = view.top + view.h + 500;
-  let i0 = 0, i1 = vis.length - 1;
-  { let a = 0, b = vis.length - 1; while (a < b) { const m = (a + b) >> 1; if (tops[m] + rowH(vis[m]) < lo) a = m + 1; else b = m; } i0 = a; }
-  { let a = i0, b = vis.length - 1; while (a < b) { const m = (a + b + 1) >> 1; if (tops[m] > hi) b = m - 1; else a = m; } i1 = a; }
+  const span = visCols.length + 1;
   const body = [];
-  const frozen0 = fr && vis[0] === 0;
-  if (frozen0 && i0 > 0) body.push(renderRow(0));
-  const topGap = vis.length ? tops[i0] - (frozen0 && i0 > 0 ? rowH(0) : 0) : 0;
-  if (topGap > 0) body.push(<tr key="gap-top" aria-hidden="true" style={{ height: topGap }}><td colSpan={cols + 1} style={{ padding: 0, border: 0 }} /></tr>);
+  for (let k = 0; k < nFrozen; k++) body.push(renderRow(vis[k]));
+  const topGap = vis.length && i0 < vis.length ? tops[i0] - frozenH : 0;
+  if (topGap > 0) body.push(<tr key="gap-top" aria-hidden="true" style={{ height: topGap }}><td colSpan={span} style={{ padding: 0, border: 0 }} /></tr>);
   for (let k = i0; k <= i1 && k < vis.length; k++) body.push(renderRow(vis[k]));
-  const botGap = vis.length ? total - (tops[i1] + rowH(vis[i1])) : 0;
-  if (botGap > 0) body.push(<tr key="gap-bot" aria-hidden="true" style={{ height: botGap }}><td colSpan={cols + 1} style={{ padding: 0, border: 0 }} /></tr>);
+  const botGap = vis.length && i1 < vis.length ? total - (tops[i1] + rowH(vis[i1])) : 0;
+  if (botGap > 0) body.push(<tr key="gap-bot" aria-hidden="true" style={{ height: botGap }}><td colSpan={span} style={{ padding: 0, border: 0 }} /></tr>);
   return (
     <div ref={scrollRef} className="relative min-h-0 flex-1 overflow-auto bg-white dark:bg-slate-900 hm-scroll" onKeyDown={onKeyDown}>
-      <div ref={gridRef} tabIndex={0} className="outline-none" aria-label="Spreadsheet grid">
+      <div ref={gridRef} tabIndex={0} className="outline-none" aria-label="Spreadsheet grid" style={z !== 1 ? { zoom: z } : undefined}>
         <table className="border-separate" style={{ borderSpacing: 0, tableLayout: "fixed", width: totalW }}>
-          <colgroup><col style={{ width: ROWHDR }} />{Array.from({ length: cols }, (_, c) => <col key={c} style={{ width: colW(c) }} />)}</colgroup>
+          <colgroup><col style={{ width: ROWHDR }} />{visCols.map((c) => <col key={c} style={{ width: colW(c) }} />)}</colgroup>
           <thead>
             <tr style={{ height: COLHDR }}>
               <th onMouseDown={() => api.selectAll()} style={{ position: "sticky", top: 0, left: 0, zIndex: 40 }} className="border-b border-r border-slate-200 bg-slate-100 dark:border-slate-700 dark:bg-slate-950" title="Select all" />
-              {Array.from({ length: cols }, (_, c) => {
-                const colSel = c >= g.c1 && c <= g.c2;
+              {visCols.map((c, idx) => {
+                const colSel = c >= g.c1 && c <= g.c2; const isFc = frozenLeft.has(c); const hiddenBefore = idx > 0 && visCols[idx - 1] !== c - 1;
                 return (
-                  <th key={c} onMouseDown={(e) => api.colHeaderDown(c, e)} style={{ position: "sticky", top: 0, zIndex: fc && c === 0 ? 38 : 30, left: fc && c === 0 ? ROWHDR : undefined }}
+                  <th key={c} onMouseDown={(e) => api.colHeaderDown(c, e)} style={{ position: "sticky", top: 0, zIndex: isFc ? 38 : 30, left: isFc ? frozenLeft.get(c) : undefined, boxShadow: hiddenBefore ? "inset 2px 0 0 #c39a3e" : undefined }}
+                    title={hiddenBefore ? "Hidden columns before " + colName(c) + " — right-click to unhide" : undefined}
                     className={"relative border-b border-r border-slate-200 dark:border-slate-700 text-[11px] font-semibold select-none " + (colSel ? "bg-amber-100 text-amber-900 dark:bg-amber-900/40 dark:text-amber-200" : "bg-slate-50 text-slate-500 dark:bg-slate-950 dark:text-slate-400") + (sheet.filter && sheet.filter.c === c ? " underline decoration-amber-500 decoration-2" : "")}>
                     {colName(c)}
                     <span onMouseDown={(e) => { e.stopPropagation(); api.colResizeStart(c, e); }} onDoubleClick={(e) => { e.stopPropagation(); api.autoFit(c); }} className="absolute right-[-3px] top-0 z-10 h-full w-[6px] cursor-col-resize" title="Drag to resize, double-click to fit" />
@@ -2213,10 +2576,19 @@ function ChartView({ data, chart, dark, height = 220 }) {
   else if (chart.type === "area") el = <AreaChart {...common}>{cg}{xa}{ya}<Tooltip {...tt} />{leg}{vis.map((s, i) => <Area key={s.name} type="monotone" dataKey={s.name} stroke={CHART_PALETTE[i % 7]} fill={CHART_PALETTE[i % 7]} fillOpacity={0.18} strokeWidth={2} isAnimationActive={false} />)}</AreaChart>;
   else if (chart.type === "pie" || chart.type === "donut") { const s = vis[0]; const rows = data.rows.filter((r) => typeof r[s.name] === "number" && r[s.name] > 0); el = <PieChart><Tooltip {...tt} /><Legend wrapperStyle={{ fontSize: 11, color: axis }} /><Pie data={rows} dataKey={s.name} nameKey="label" innerRadius={chart.type === "donut" ? "52%" : 0} outerRadius="80%" paddingAngle={chart.type === "donut" ? 2 : 0} stroke={dark ? "#0f172a" : "#fff"} isAnimationActive={false}>{rows.map((_, i) => <PieCell key={i} fill={CHART_PALETTE[i % 7]} />)}</Pie></PieChart>; }
   else if (chart.type === "scatter") { const sx = vis[0], sy = vis[1] || data.series.find((s) => s.name !== sx.name) || sx; const pts = data.rows.map((r) => ({ x: r[sx.name], y: r[sy.name], label: r.label })).filter((p) => typeof p.x === "number" && typeof p.y === "number"); el = <ScatterChart margin={common.margin}><CartesianGrid stroke={grid} /><XAxis type="number" dataKey="x" name={sx.name} tick={{ fill: axis, fontSize: 11 }} tickFormatter={(v) => fmt(v, sx)} /><YAxis type="number" dataKey="y" name={sy.name} tick={{ fill: axis, fontSize: 11 }} tickFormatter={(v) => fmt(v, sy)} width={58} /><ZAxis range={[60, 60]} /><Tooltip {...tt} formatter={(v, n) => [fmt(v, n === sx.name ? sx : sy), n]} /><Scatter data={pts} fill={CHART_PALETTE[0]} isAnimationActive={false} /></ScatterChart>; }
+  else if (chart.type === "combo") { const [first, ...rest] = vis; el = <ComposedChart {...common}>{cg}{xa}<YAxis yAxisId="l" tick={{ fill: axis, fontSize: 11 }} tickLine={false} axisLine={false} tickFormatter={(v) => fmt(v, first)} width={58} />{rest.length ? <YAxis yAxisId="r" orientation="right" tick={{ fill: axis, fontSize: 11 }} tickLine={false} axisLine={false} tickFormatter={(v) => fmt(v, rest[0])} width={52} /> : null}<Tooltip {...tt} /><Legend wrapperStyle={{ fontSize: 11, color: axis }} /><Bar yAxisId="l" dataKey={first.name} fill={CHART_PALETTE[0]} radius={[3, 3, 0, 0]} maxBarSize={38} isAnimationActive={false} />{rest.map((s, i) => <Line key={s.name} yAxisId="r" type="monotone" dataKey={s.name} stroke={CHART_PALETTE[(i + 1) % 7]} strokeWidth={2.2} dot={{ r: 2.5 }} isAnimationActive={false} />)}</ComposedChart>; }
+  else if (chart.type === "waterfall") {
+    const s = vis[0]; let run = 0; const rows = data.rows.map((r) => { const v = typeof r[s.name] === "number" ? r[s.name] : 0; const isTotal = /total|net|closing|end/i.test(r.label); const base = isTotal ? 0 : v >= 0 ? run : run + v; const out = { label: r.label, base: Math.max(0, base), up: !isTotal && v >= 0 ? v : 0, down: !isTotal && v < 0 ? -v : 0, total: isTotal ? v : 0, raw: v }; run = isTotal ? v : run + v; return out; });
+    el = <BarChart data={rows} margin={common.margin}>{cg}{xa}{ya}<Tooltip {...tt} formatter={(v, n, p) => (n === "base" ? [null, null] : [fmt(p.payload.raw, s), n === "up" ? "Increase" : n === "down" ? "Decrease" : "Total"])} /><Bar dataKey="base" stackId="w" fill="transparent" isAnimationActive={false} /><Bar dataKey="up" stackId="w" fill="#059669" isAnimationActive={false} /><Bar dataKey="down" stackId="w" fill="#e11d48" isAnimationActive={false} /><Bar dataKey="total" stackId="w" fill={CHART_PALETTE[1]} radius={[3, 3, 0, 0]} isAnimationActive={false} /></BarChart>;
+  }
+  else if (chart.type === "pareto") { const s = vis[0]; const sorted = data.rows.filter((r) => typeof r[s.name] === "number").sort((a, b) => b[s.name] - a[s.name]); const tot = sorted.reduce((a, r) => a + r[s.name], 0) || 1; let cum = 0; const rows = sorted.map((r) => { cum += r[s.name]; return { label: r.label, [s.name]: r[s.name], "Cumulative %": cum / tot }; }); el = <ComposedChart data={rows} margin={common.margin}>{cg}{xa}<YAxis yAxisId="l" tick={{ fill: axis, fontSize: 11 }} tickLine={false} axisLine={false} tickFormatter={(v) => fmt(v, s)} width={58} /><YAxis yAxisId="r" orientation="right" domain={[0, 1]} tick={{ fill: axis, fontSize: 11 }} tickLine={false} axisLine={false} tickFormatter={(v) => Math.round(v * 100) + "%"} width={40} /><Tooltip {...tt} formatter={(v, n) => [n === "Cumulative %" ? formatValue(v, "pct", 1) : fmt(v, s), n]} /><Bar yAxisId="l" dataKey={s.name} fill={CHART_PALETTE[0]} radius={[3, 3, 0, 0]} isAnimationActive={false} /><Line yAxisId="r" type="monotone" dataKey="Cumulative %" stroke={CHART_PALETTE[1]} strokeWidth={2} dot={{ r: 2.5 }} isAnimationActive={false} /><ReferenceLine yAxisId="r" y={0.8} stroke="#e11d48" strokeDasharray="4 3" /></ComposedChart>; }
+  else if (chart.type === "histogram") { const s = vis[0]; const nums = data.rows.map((r) => r[s.name]).filter((v) => typeof v === "number"); if (!nums.length) return <div className="flex h-24 items-center justify-center text-[12px] text-slate-500">No numbers to bin.</div>; const mn = Math.min(...nums), mx = Math.max(...nums); const k = Math.max(4, Math.min(20, Math.ceil(Math.sqrt(nums.length)))); const w = (mx - mn) / k || 1; const bins = Array.from({ length: k }, (_, i) => ({ label: fmt(mn + i * w, s) + "–" + fmt(mn + (i + 1) * w, s), Count: 0 })); nums.forEach((v) => { bins[Math.min(k - 1, Math.floor((v - mn) / w))].Count++; }); el = <BarChart data={bins} margin={common.margin}>{cg}<XAxis dataKey="label" tick={{ fill: axis, fontSize: 10 }} tickLine={false} axisLine={{ stroke: grid }} interval="preserveStartEnd" /><YAxis allowDecimals={false} tick={{ fill: axis, fontSize: 11 }} tickLine={false} axisLine={false} width={36} /><Tooltip {...tt} formatter={(v) => [v, "Count"]} /><Bar dataKey="Count" fill={CHART_PALETTE[0]} isAnimationActive={false} /></BarChart>; }
+  else if (chart.type === "treemap") { const s = vis[0]; const rows = data.rows.filter((r) => typeof r[s.name] === "number" && r[s.name] > 0).map((r, i) => ({ name: r.label, size: r[s.name], fill: CHART_PALETTE[i % 7] })); el = <Treemap data={rows} dataKey="size" nameKey="name" stroke={dark ? "#0f172a" : "#fff"} isAnimationActive={false} content={({ x, y, width, height, name, fill, size }) => (<g><rect x={x} y={y} width={width} height={height} fill={fill} stroke={dark ? "#0f172a" : "#fff"} />{width > 60 && height > 28 ? <><text x={x + 6} y={y + 16} fill="#fff" fontSize={11} fontWeight={600}>{String(name).slice(0, Math.floor(width / 7))}</text><text x={x + 6} y={y + 30} fill="#fff" fontSize={10} opacity={0.85}>{fmt(size, s)}</text></> : null}</g>)}><Tooltip {...tt} formatter={(v) => [fmt(v, s), s.name]} /></Treemap>; }
+  else if (chart.type === "funnel") { const s = vis[0]; const rows = data.rows.filter((r) => typeof r[s.name] === "number").map((r, i) => ({ name: r.label, value: r[s.name], fill: CHART_PALETTE[i % 7] })); el = <FunnelChart><Tooltip {...tt} formatter={(v) => [fmt(v, s), s.name]} /><Funnel dataKey="value" data={rows} isAnimationActive={false}><LabelList position="right" fill={axis} stroke="none" dataKey="name" fontSize={11} /></Funnel></FunnelChart>; }
   else el = <BarChart {...common}>{cg}{xa}{ya}<Tooltip {...tt} cursor={{ fill: dark ? "rgba(148,163,184,0.08)" : "rgba(15,23,42,0.04)" }} />{leg}{vis.map((s, i) => <Bar key={s.name} dataKey={s.name} fill={CHART_PALETTE[i % 7]} radius={[3, 3, 0, 0]} maxBarSize={38} isAnimationActive={false} />)}</BarChart>;
   return <div style={{ height }} className="w-full"><ResponsiveContainer width="100%" height="100%">{el}</ResponsiveContainer></div>;
 }
-const CHART_TYPES = [["bar", "Bar", BarChart3], ["line", "Line", LineIcon], ["area", "Area", AreaIcon], ["pie", "Pie", PieIcon], ["donut", "Donut", CircleDot], ["scatter", "Scatter", ScatterIcon]];
+const CHART_TYPES = [["bar", "Bar", BarChart3], ["line", "Line", LineIcon], ["area", "Area", AreaIcon], ["combo", "Combo bar + line (2 axes)", Layers], ["waterfall", "Waterfall", Rows3], ["pareto", "Pareto", Sigma], ["histogram", "Histogram", Columns3], ["pie", "Pie", PieIcon], ["donut", "Donut", CircleDot], ["treemap", "Treemap", LayoutGrid], ["funnel", "Funnel", Filter], ["scatter", "Scatter", ScatterIcon]];
 
 /* ---------- team badge (connection + who is here) ---------- */
 function TeamBadge({ team, whoName }) {
@@ -2294,19 +2666,19 @@ function labelFor(wb, engine, sid, r, c) {
 }
 
 /* ---------- command palette ---------- */
-function CommandPalette({ onClose, onRun, customWords, setCustomWords, initialQuery }) {
+function CommandPalette({ onClose, onRun, customWords, setCustomWords, initialQuery, extraActions }) {
   const [q, setQ] = useState(initialQuery || ""); const [idx, setIdx] = useState(0);
   const [adding, setAdding] = useState(false); const [word, setWord] = useState(""); const [target, setTarget] = useState("fn:SUM");
   const inputRef = useRef(null);
   useEffect(() => { setQ(initialQuery || ""); }, [initialQuery]);
   React.useLayoutEffect(() => { if (!adding && inputRef.current) inputRef.current.focus(); }, [adding]);
-  const results = useMemo(() => searchActions(q, customWords), [q, customWords]);
+  const results = useMemo(() => searchActions(q, customWords, extraActions), [q, customWords, extraActions]);
   useEffect(() => setIdx(0), [q]);
   const run = (a) => { onClose(); setTimeout(() => onRun(a.id), 0); };
   const key = (e) => {
     if (e.key === "ArrowDown") { e.preventDefault(); setIdx((i) => Math.min(results.length - 1, i + 1)); }
     else if (e.key === "ArrowUp") { e.preventDefault(); setIdx((i) => Math.max(0, i - 1)); }
-    else if (e.key === "Enter") { e.preventDefault(); const live = e.currentTarget.value === q ? results : searchActions(e.currentTarget.value, customWords); const pick = live[e.currentTarget.value === q ? idx : 0]; if (pick) run(pick.a); }
+    else if (e.key === "Enter") { e.preventDefault(); const live = e.currentTarget.value === q ? results : searchActions(e.currentTarget.value, customWords, extraActions); const pick = live[e.currentTarget.value === q ? idx : 0]; if (pick) run(pick.a); }
     else if (e.key === "Escape") { e.preventDefault(); onClose(); }
   };
   const saveWord = () => { const w = word.trim(); if (!w) return; setCustomWords({ ...customWords, [w.toLowerCase()]: target }); setWord(""); setAdding(false); setQ(w); };
@@ -2351,7 +2723,7 @@ function CommandPalette({ onClose, onRun, customWords, setCustomWords, initialQu
 }
 
 /* ---------- drawer shell ---------- */
-const DRAWER_TABS = [["copilot", "Copilot", Bot], ["pivot", "Pivot", Table2], ["charts", "Charts", BarChart3], ["whatif", "What-If", SlidersHorizontal], ["audit", "Audit", ShieldCheck], ["snapshots", "Snapshots", History]];
+const DRAWER_TABS = [["comments", "Comments", MessageCircle], ["copilot", "Copilot", Bot], ["pivot", "Pivot", Table2], ["charts", "Charts", BarChart3], ["whatif", "What-If", SlidersHorizontal], ["audit", "Audit", ShieldCheck], ["snapshots", "Snapshots", History]];
 function Drawer({ tab, setTab, onClose, children }) {
   return (
     <aside className="flex h-full w-full flex-col border-l border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900 md:w-[380px] md:min-w-[380px]" aria-label="Side panel">
@@ -3336,12 +3708,14 @@ function AIFillModal({ sheet, values, tbl, onApply, onClose }) {
  * whole fields, so two people editing different cells of a block both win.
  * ===================================================================== */
 const CHUNK = 100;
-const CFG_KEYS = ["name", "colW", "rowH", "rows", "cols", "freezeRow", "freezeCol", "cf", "validation", "sliders", "charts", "views", "automations"];
-const LOCAL_KEYS = ["activeView", "filter"];
+const CFG_KEYS = ["name", "colW", "rowH", "rows", "cols", "freezeRow", "freezeCol", "freezeRows", "freezeCols", "cf", "validation", "sliders", "charts", "views", "automations", "tables", "merges", "hiddenRows", "hiddenCols", "groups", "query"];
+const LOCAL_KEYS = ["activeView", "filter", "slice"];
 const chunkOf = (addr) => { const p = parseA1(addr); return p ? Math.floor(p.r / CHUNK) : 0; };
 const encCell = (cell) => (cell ? [cell.v === undefined ? "" : cell.v, cell.s && Object.keys(cell.s).length ? cell.s : 0] : null);
 const decCell = (a) => (Array.isArray(a) ? (a[1] ? { v: a[0], s: a[1] } : { v: a[0] }) : null);
 const cfgOf = (s) => { const o = {}; for (const k of CFG_KEYS) if (s[k] !== undefined) o[k] = s[k]; return o; };
+const inRanges = (ranges, addr) => { if (!ranges || !ranges.length) return null; const p = parseA1(addr); if (!p) return null; for (const pr of ranges) { const g = parseRangeA1(pr.range); if (g && p.r >= g.r1 && p.r <= g.r2 && p.c >= g.c1 && p.c <= g.c2) return pr; } return null; };
+const stripNullsDeep = (m) => { const o = {}; for (const [k, v] of Object.entries(m || {})) { if (v === null || v === undefined) continue; o[k] = v && typeof v === "object" && !Array.isArray(v) ? stripNullsDeep(v) : v; } return o; };
 const dayKey = (ts) => { const d = new Date(ts); return d.getFullYear() + String(d.getMonth() + 1).padStart(2, "0") + String(d.getDate()).padStart(2, "0"); };
 
 /* ---------- deltas: what a change touched (drives selective undo + sync) ---------- */
@@ -3351,27 +3725,27 @@ function diffMapKeys(a, b, into) {
   for (const k in a) if (!(k in b)) into.add(k);
 }
 function diffWb(a, b) {
-  const d = { meta: a.title !== b.title || a.names !== b.names, order: a.sheets.map((s) => s.id).join("|") !== b.sheets.map((s) => s.id).join("|"), sheets: new Map(), snaps: a.snapshots !== b.snapshots, empty: true };
+  const d = { meta: a.title !== b.title || a.names !== b.names || a.scenarios !== b.scenarios || a.macros !== b.macros, order: a.sheets.map((s) => s.id).join("|") !== b.sheets.map((s) => s.id).join("|"), sheets: new Map(), snaps: a.snapshots !== b.snapshots, empty: true };
   const am = new Map(a.sheets.map((s) => [s.id, s])); const bm = new Map(b.sheets.map((s) => [s.id, s]));
   for (const id of new Set([...am.keys(), ...bm.keys()])) {
     const x = am.get(id), y = bm.get(id); if (x === y) continue;
-    const e = { added: !x, removed: !y, cfg: new Set(), local: new Set(), addrs: new Set(), notes: new Set(), pages: new Set() };
+    const e = { added: !x, removed: !y, cfg: new Set(), local: new Set(), addrs: new Set(), notes: new Set(), pages: new Set(), comments: new Set(), protect: false };
     if (x && y) {
       for (const k of CFG_KEYS) if (x[k] !== y[k]) e.cfg.add(k);
       for (const k of LOCAL_KEYS) if (x[k] !== y[k]) e.local.add(k);
-      diffMapKeys(x.cells, y.cells, e.addrs); diffMapKeys(x.notes, y.notes, e.notes); diffMapKeys(x.pages, y.pages, e.pages);
-      if (!e.cfg.size && !e.local.size && !e.addrs.size && !e.notes.size && !e.pages.size) continue;
+      diffMapKeys(x.cells, y.cells, e.addrs); diffMapKeys(x.notes, y.notes, e.notes); diffMapKeys(x.pages, y.pages, e.pages); diffMapKeys(x.comments, y.comments, e.comments); e.protect = x.protect !== y.protect;
+      if (!e.cfg.size && !e.local.size && !e.addrs.size && !e.notes.size && !e.pages.size && !e.comments.size && !e.protect) continue;
     }
     d.sheets.set(id, e);
   }
   d.empty = !d.meta && !d.order && !d.snaps && d.sheets.size === 0;
-  d.onlyLocal = !d.meta && !d.order && !d.snaps && [...d.sheets.values()].every((e) => !e.added && !e.removed && !e.cfg.size && !e.addrs.size && !e.notes.size && !e.pages.size);
+  d.onlyLocal = !d.meta && !d.order && !d.snaps && [...d.sheets.values()].every((e) => !e.added && !e.removed && !e.cfg.size && !e.addrs.size && !e.notes.size && !e.pages.size && !e.comments.size && !e.protect);
   return d;
 }
 /* Copy everything a delta touched from `src` into `cur` (undo: src = state before; redo: state after) */
 function applyDelta(cur, src, d) {
   const out = { ...cur };
-  if (d.meta) { out.title = src.title; out.names = src.names; }
+  if (d.meta) { out.title = src.title; out.names = src.names; out.scenarios = src.scenarios; out.macros = src.macros; }
   if (d.snaps) out.snapshots = src.snapshots;
   const srcMap = new Map(src.sheets.map((s) => [s.id, s])); const sheets = [...cur.sheets];
   for (const [id, e] of d.sheets) {
@@ -3382,7 +3756,7 @@ function applyDelta(cur, src, d) {
     const c = { ...sheets[i] };
     e.cfg.forEach((k) => { c[k] = s[k]; }); e.local.forEach((k) => { c[k] = s[k]; });
     const copyKeys = (field, keys) => { if (!keys.size) return; const m = { ...(c[field] || {}) }; const from = s[field] || {}; keys.forEach((k) => { if (from[k] !== undefined) m[k] = from[k]; else delete m[k]; }); c[field] = m; };
-    copyKeys("cells", e.addrs); copyKeys("notes", e.notes); copyKeys("pages", e.pages);
+    copyKeys("cells", e.addrs); copyKeys("notes", e.notes); copyKeys("pages", e.pages); copyKeys("comments", e.comments); if (e.protect) c.protect = s.protect;
     sheets[i] = c;
   }
   if (d.order) { const pos = new Map(src.sheets.map((s, i) => [s.id, i])); sheets.sort((x, y) => (pos.get(x.id) ?? 1e9) - (pos.get(y.id) ?? 1e9)); }
@@ -3400,7 +3774,7 @@ const stripNulls = (m) => { const o = {}; for (const [k, v] of Object.entries(m 
 class Collab {
   constructor(db, me, hooks) {
     this.db = db; this.me = me || { id: null }; this.hooks = hooks;
-    this.c = { meta: null, sheets: new Map(), cells: new Map(), notes: new Map(), pages: new Map(), snaps: new Map(), logs: new Map() };
+    this.c = { meta: null, sheets: new Map(), cells: new Map(), notes: new Map(), pages: new Map(), snaps: new Map(), logs: new Map(), protect: new Map(), pcells: new Map(), comments: new Map() };
     this.loaded = new Set(); this.unsubs = []; this.known = new Set();
     this.queue = new Map(); this.inflight = new Set(); this.recent = new Map(); this.dirty = new Map(); this.timer = null;
     this.snapCache = new Map(); this.myLog = []; this.myLogDoc = null; this.cellsMemo = new Map(); this.stopped = false;
@@ -3412,12 +3786,12 @@ class Collab {
     };
     const coll = (name, field) => sub(name, this.db.collection(name), (snap) => { const m = new Map(); for (const d of snap.docs) { m.set(d.id, d.data()); this.known.add(name + "/" + d.id); } for (const k of this.c[field].keys()) if (!m.has(k)) this.known.delete(name + "/" + k); this.c[field] = m; });
     sub("hm", this.db.doc("hm/meta"), (snap) => { this.c.meta = snap.exists ? snap.data() : null; if (snap.exists) this.known.add("hm/meta"); });
-    coll("sheets", "sheets"); coll("cells", "cells"); coll("notes", "notes"); coll("pages", "pages"); coll("snaps", "snaps");
+    coll("sheets", "sheets"); coll("cells", "cells"); coll("notes", "notes"); coll("pages", "pages"); coll("snaps", "snaps"); coll("protect", "protect"); coll("pcells", "pcells"); coll("comments", "comments");
     const since = dayKey(Date.now() - 14 * 86400000);
     sub("logs", this.db.collection("logs").where("day", ">=", since), (snap) => { const m = new Map(); for (const d of snap.docs) m.set(d.id, d.data()); this.c.logs = m; });
   }
   stop() { this.stopped = true; this.unsubs.forEach((u) => { try { u(); } catch (e) { /* ignore */ } }); this.unsubs = []; }
-  ready() { return ["hm", "sheets", "cells", "notes", "pages", "snaps", "logs"].every((n) => this.loaded.has(n)); }
+  ready() { return ["hm", "sheets", "cells", "notes", "pages", "snaps", "logs", "protect", "pcells", "comments"].every((n) => this.loaded.has(n)); }
   isEmpty() { return !this.c.meta; }
   changed() { if (this.ready() && this.hooks.onRemote) { clearTimeout(this.rt); this.rt = setTimeout(() => this.hooks.onRemote(), 30); } }
   busy(path) { if (this.queue.has(path) || this.inflight.has(path)) return true; const t = this.recent.get(path); return t !== undefined && Date.now() - t < 2500; }
@@ -3426,7 +3800,7 @@ class Collab {
   /* rebuild the workbook from the store, keeping local values that are still being written */
   build(cur) {
     const curMap = new Map(cur.sheets.map((s) => [s.id, s]));
-    const meta = this.busy("hm/meta") || !this.c.meta ? { title: cur.title, names: cur.names, order: cur.sheets.map((s) => s.id) } : this.c.meta;
+    const meta = this.busy("hm/meta") || !this.c.meta ? { title: cur.title, names: cur.names, scenarios: cur.scenarios, macros: cur.macros, order: cur.sheets.map((s) => s.id) } : this.c.meta;
     const order = [...(meta.order || [])];
     for (const s of cur.sheets) if (!order.includes(s.id) && this.busy("sheets/" + s.id)) order.push(s.id);
     const sheets = [];
@@ -3439,10 +3813,13 @@ class Collab {
       const memo = this.cellsMemo.get(sid); let cells;
       if (memo && memo.chunks.length === chunks.length && memo.chunks.every((c, i) => c === chunks[i])) cells = memo.cells;
       else { cells = {}; for (const ch of chunks) for (const [a, v] of Object.entries(ch.cells || {})) { const c = decCell(v); if (c && !(c.v === "" && !c.s)) cells[a] = c; } this.cellsMemo.set(sid, { chunks, cells }); }
+      const protect = this.busy("protect/" + sid) && cs ? cs.protect || [] : ((this.c.protect.get(sid) || {}).ranges || []);
+      if (protect.length) { cells = { ...cells }; for (const a of Object.keys(cells)) if (inRanges(protect, a)) delete cells[a]; for (const [id, data] of this.c.pcells) { if (!data || data.sid !== sid) continue; for (const [a, v] of Object.entries(data.cells || {})) { if (!inRanges(protect, a)) continue; const c = decCell(v); if (c && !(c.v === "" && !c.s)) cells[a] = c; } } }
       const dirty = this.dirty.get(sid);
       if (dirty && dirty.size && cs) { cells = { ...cells }; const now = Date.now(); for (const [a, exp] of dirty) { if (exp < now) { dirty.delete(a); continue; } if (cs.cells[a]) cells[a] = cs.cells[a]; else delete cells[a]; } }
       const mapDoc = (coll, field) => { const path = coll + "/" + sid; if (this.busy(path) && cs) return cs[field] || {}; const doc = this.c[coll].get(sid); return doc ? stripNulls(doc[field]) : cs && !this.c[coll].size && !this.loaded.has(coll) ? cs[field] || {} : {}; };
-      sheets.push({ ...cfg, id: sid, cells, notes: mapDoc("notes", "notes"), pages: mapDoc("pages", "pages"), activeView: cs ? cs.activeView : (LS.get("hmsheets.views", {}) || {})[sid] || "grid", filter: cs ? cs.filter || null : null,
+      const comments = this.busy("comments/" + sid) && cs ? cs.comments || {} : stripNullsDeep((this.c.comments.get(sid) || {}).threads);
+      sheets.push({ ...cfg, id: sid, cells, protect, comments, notes: mapDoc("notes", "notes"), pages: mapDoc("pages", "pages"), activeView: cs ? cs.activeView : (LS.get("hmsheets.views", {}) || {})[sid] || "grid", filter: cs ? cs.filter || null : null, slice: cs ? cs.slice || null : null, tables: cfg.tables || [], merges: cfg.merges || [], hiddenRows: cfg.hiddenRows || [], hiddenCols: cfg.hiddenCols || [], groups: cfg.groups || [],
         colW: cfg.colW || {}, rowH: cfg.rowH || {}, rows: Math.max(cfg.rows || 0, 1000), cols: cfg.cols || 26, cf: cfg.cf || [], validation: cfg.validation || {}, sliders: cfg.sliders || {}, charts: cfg.charts || [], views: cfg.views || [], automations: cfg.automations || [] });
     }
     if (!sheets.length) return null;
@@ -3457,7 +3834,7 @@ class Collab {
     for (const d of this.c.logs.values()) for (const e of d.entries || []) { const k = e.ts + "|" + e.sid + "|" + e.addr + "|" + e.a + "|" + (e.by || ""); if (!seen.has(k)) { seen.add(k); log.push(e); } }
     for (const e of this.myLog) { const k = e.ts + "|" + e.sid + "|" + e.addr + "|" + e.a + "|" + (e.by || ""); if (!seen.has(k)) { seen.add(k); log.push(e); } }
     log.sort((a, b) => a.ts - b.ts);
-    return { ...cur, title: meta.title || cur.title, names: meta.names || {}, sheets, snapshots: snaps.slice(-20), log: log.slice(-500) };
+    return { ...cur, title: meta.title || cur.title, names: meta.names || {}, scenarios: meta.scenarios || [], macros: meta.macros || [], sheets, snapshots: snaps.slice(-20), log: log.slice(-500) };
   }
 
   /* ---- writes ---- */
@@ -3504,15 +3881,23 @@ class Collab {
 
   writeSheetAll(s) {
     this.enqueue("sheets/" + s.id, { kind: "set", body: cfgOf(s) });
-    const byChunk = new Map(); for (const [a, cell] of Object.entries(s.cells || {})) { const k = chunkOf(a); if (!byChunk.has(k)) byChunk.set(k, {}); byChunk.get(k)[a] = encCell(cell); }
+    this.enqueue("protect/" + s.id, { kind: "set", body: { ranges: s.protect || [] } });
+    this.enqueue("comments/" + s.id, { kind: "set", body: { threads: s.comments || {} }, field: "threads" });
+    this.writeProtected(s);
+    const byChunk = new Map(); for (const [a, cell] of Object.entries(s.cells || {})) { if (inRanges(s.protect, a)) continue; const k = chunkOf(a); if (!byChunk.has(k)) byChunk.set(k, {}); byChunk.get(k)[a] = encCell(cell); }
     for (const [path] of [...this.c.cells].map(([id]) => ["cells/" + id])) { const id = path.slice(6); const data = this.c.cells.get(id); if (data && data.sid === s.id && !byChunk.has(data.k)) this.enqueue(path, { kind: "delete" }); }
     for (const [k, cells] of byChunk) this.enqueue(`cells/${s.id}~${k}`, { kind: "set", body: { sid: s.id, k, cells } });
     this.enqueue("notes/" + s.id, { kind: "set", body: { notes: s.notes || {} }, field: "notes" });
     this.enqueue("pages/" + s.id, { kind: "set", body: { pages: s.pages || {} }, field: "pages" });
     this.markDirty(s.id, Object.keys(s.cells || {}));
   }
+  writeProtected(s) {
+    const byChunk = new Map(); for (const [a, cell] of Object.entries(s.cells || {})) { if (!inRanges(s.protect, a)) continue; const k = chunkOf(a); if (!byChunk.has(k)) byChunk.set(k, {}); byChunk.get(k)[a] = encCell(cell); }
+    for (const [id, data] of this.c.pcells) if (data && data.sid === s.id && !byChunk.has(data.k)) this.enqueue("pcells/" + id, { kind: "delete" });
+    for (const [k, cells] of byChunk) this.enqueue(`pcells/${s.id}~${k}`, { kind: "set", body: { sid: s.id, k, cells } });
+  }
   push(prev, next, d) {
-    if (d.meta || d.order) this.enqueue("hm/meta", { kind: "set", body: { title: next.title, names: next.names || {}, order: next.sheets.map((s) => s.id), ts: Date.now(), by: this.me.id || null } });
+    if (d.meta || d.order) this.enqueue("hm/meta", { kind: "set", body: { title: next.title, names: next.names || {}, scenarios: next.scenarios || [], macros: next.macros || [], order: next.sheets.map((s) => s.id), ts: Date.now(), by: this.me.id || null } });
     const nm = new Map(next.sheets.map((s) => [s.id, s]));
     for (const [sid, e] of d.sheets) {
       const y = nm.get(sid);
@@ -3524,8 +3909,19 @@ class Collab {
       }
       if (e.added) { this.writeSheetAll(y); continue; }
       if (e.cfg.size) this.enqueue("sheets/" + sid, { kind: "set", body: cfgOf(y) });
+      if (e.protect) {
+        // protection changed: rewrite the locked cells and the normal blocks those ranges touch
+        this.enqueue("protect/" + sid, { kind: "set", body: { ranges: y.protect || [] } }); this.writeProtected(y);
+        const x = (prev.sheets.find((q) => q.id === sid) || {}); const touched = new Set(); for (const pr of [...(x.protect || []), ...(y.protect || [])]) { const g = parseRangeA1(pr.range); if (g) for (let k = Math.floor(g.r1 / CHUNK); k <= Math.floor(g.r2 / CHUNK); k++) touched.add(k); }
+        for (const k of touched) { const cells = {}; const r0 = k * CHUNK, r1 = r0 + CHUNK - 1; for (const [a, cell] of Object.entries(y.cells)) { const p = parseA1(a); if (p && p.r >= r0 && p.r <= r1 && !inRanges(y.protect, a)) cells[a] = encCell(cell); } this.enqueue(`cells/${sid}~${k}`, { kind: "set", body: { sid, k, cells } }); }
+      }
+      if (e.comments.size) { const m = {}; for (const t of e.comments) m[t] = (y.comments || {})[t] ?? null; this.enqueue("comments/" + sid, { kind: "update", body: { threads: m }, field: "threads", full: () => ({ threads: { ...(y.comments || {}) } }) }); }
       if (e.addrs.size) {
-        const groups = new Map(); for (const a of e.addrs) { const k = chunkOf(a); if (!groups.has(k)) groups.set(k, []); groups.get(k).push(a); }
+        const locked = [...e.addrs].filter((a) => inRanges(y.protect, a));
+        if (locked.length) { const groupsP = new Map(); for (const a of locked) { const k = chunkOf(a); if (!groupsP.has(k)) groupsP.set(k, []); groupsP.get(k).push(a); } for (const [k, addrs] of groupsP) { const cells = {}; for (const a of addrs) cells[a] = encCell(y.cells[a]); const fullP = () => { const out = {}; const r0 = k * CHUNK, r1 = r0 + CHUNK - 1; const ys = nm.get(sid); for (const [a, cell] of Object.entries(ys ? ys.cells : {})) { const p = parseA1(a); if (p && p.r >= r0 && p.r <= r1 && inRanges(ys.protect, a)) out[a] = encCell(cell); } return { sid, k, cells: out }; }; this.enqueue(`pcells/${sid}~${k}`, { kind: "update", body: { sid, k, cells }, field: "cells", full: fullP }); } this.markDirty(sid, locked); }
+      }
+      if (e.addrs.size) {
+        const groups = new Map(); for (const a of e.addrs) { if (inRanges(y.protect, a)) continue; const k = chunkOf(a); if (!groups.has(k)) groups.set(k, []); groups.get(k).push(a); }
         for (const [k, addrs] of groups) {
           const path = `cells/${sid}~${k}`;
           const fullChunk = () => { const cells = {}; const r0 = k * CHUNK, r1 = r0 + CHUNK - 1; const ys = nm.get(sid); for (const [a, cell] of Object.entries(ys ? ys.cells : {})) { const p = parseA1(a); if (p && p.r >= r0 && p.r <= r1) cells[a] = encCell(cell); } return { sid, k, cells }; };
@@ -3565,9 +3961,625 @@ class Collab {
     this.enqueue("logs/" + id, { kind: "set", body: { by: this.me.id, day, entries: all } });
   }
   uploadAll(wb) {
-    this.enqueue("hm/meta", { kind: "set", body: { title: wb.title, names: wb.names || {}, order: wb.sheets.map((s) => s.id), ts: Date.now(), by: this.me.id || null } });
+    this.enqueue("hm/meta", { kind: "set", body: { title: wb.title, names: wb.names || {}, scenarios: wb.scenarios || [], macros: wb.macros || [], order: wb.sheets.map((s) => s.id), ts: Date.now(), by: this.me.id || null } });
     for (const s of wb.sheets) this.writeSheetAll(s);
   }
+}
+/* =====================================================================
+ * Section 6d: Excel-class features — tables & slicers, formats, name
+ * manager, forecast sheet, solver, data tables, scenarios, transforms,
+ * flash fill, python bridge, protected ranges, comments, macros
+ * ===================================================================== */
+
+/* ---------- tables ---------- */
+const TABLE_NAME_RE = /^[A-Za-z_][A-Za-z0-9_.]*$/;
+const tableGeom = (t) => { const g = parseRangeA1(t.range); return g ? { ...g, dr1: g.r1 + 1, dr2: g.r2 - (t.totals ? 1 : 0) } : null; };
+const sliceKey = (v) => (v === null || v === undefined || v === "" ? "(blank)" : toStr(v));
+const monthKey = (serial) => { const t = ymd(serial); return MONTHS[t.m] + " " + t.y; };
+function tableColumns(sheet, values, t) { const g = tableGeom(t); if (!g) return []; const out = []; for (let c = g.c1; c <= g.c2; c++) out.push({ c, name: toStr(values.get(A(g.r1, c)) ?? "") || colName(c), date: ((sheet.cells[A(g.dr1, c)] || {}).s || {}).fmt === "date" }); return out; }
+function tableRowKey(sheet, values, r, c) { const s = ((sheet.cells[A(r, c)] || {}).s || {}); const v = values.get(A(r, c)); if (s.fmt === "date" && typeof v === "number") return monthKey(v); return sliceKey(v); }
+function computeTableHidden(sheet, values) {
+  const hid = new Set(); const slice = sheet.slice || {};
+  for (const t of sheet.tables || []) {
+    const sel = slice[t.name]; if (!sel) continue; const g = tableGeom(t); if (!g) continue;
+    const active = Object.entries(sel).filter(([, list]) => Array.isArray(list) && list.length);
+    if (!active.length) continue;
+    for (let r = g.dr1; r <= g.dr2; r++) if (!active.every(([c, list]) => list.includes(tableRowKey(sheet, values, r, +c)))) hid.add(r);
+  }
+  return hid;
+}
+function buildTableMap(sheet) {
+  const m = new Map(); const slice = sheet.slice || {};
+  for (const t of sheet.tables || []) {
+    const g = tableGeom(t); if (!g) continue;
+    for (let c = g.c1; c <= g.c2; c++) {
+      const filtered = !!(slice[t.name] && slice[t.name][c] && slice[t.name][c].length);
+      m.set(A(g.r1, c), { k: "th", t: t.name, filtered });
+      for (let r = g.dr1; r <= g.dr2; r++) if (t.banded !== false && (r - g.dr1) % 2 === 1) m.set(A(r, c), { k: "band", t: t.name });
+      if (t.totals) m.set(A(g.r2, c), { k: "tot", t: t.name });
+    }
+  }
+  return m;
+}
+function CreateTableModal({ sheet, range, existing, onCreate, onClose }) {
+  let n = 1; while (existing.includes("Table" + n)) n++;
+  const [name, setName] = useState("Table" + n); const [rng, setRng] = useState(range); const [totals, setTotals] = useState(false); const [banded, setBanded] = useState(true);
+  const g = parseRangeA1(rng); const okName = TABLE_NAME_RE.test(name) && !/^[A-Za-z]{1,3}\d+$/.test(name) && !existing.some((x) => x.toLowerCase() === name.toLowerCase());
+  const overlap = g && (sheet.tables || []).some((t) => { const h = parseRangeA1(t.range); return h && !(g.r2 < h.r1 || g.r1 > h.r2 || g.c2 < h.c1 || g.c1 > h.c2); });
+  return (
+    <Modal title="Format as table" icon={Table2} onClose={onClose} footer={<><Btn onClick={onClose}>Cancel</Btn><Btn primary disabled={!g || !okName || overlap || g.r2 <= g.r1} onClick={() => { onCreate({ name, range: rangeA1(g), totals, banded }); onClose(); }}><Check size={14} /> Create table</Btn></>}>
+      <div className="grid grid-cols-2 gap-3">
+        <Field label="Table name" hint="Use it in formulas: =SUM(Name[Column])"><input id="tbl-name" className={inputCls} value={name} onChange={(e) => setName(e.target.value)} autoFocus /></Field>
+        <Field label="Range (first row = headers)"><input id="tbl-range" className={inputCls} value={rng} onChange={(e) => setRng(e.target.value)} /></Field>
+      </div>
+      <div className="mt-3 flex gap-5 text-[12.5px]"><label className="inline-flex items-center gap-1.5"><input type="checkbox" id="tbl-totals" checked={totals} onChange={(e) => setTotals(e.target.checked)} /> Add a total row</label><label className="inline-flex items-center gap-1.5"><input type="checkbox" id="tbl-band" checked={banded} onChange={(e) => setBanded(e.target.checked)} /> Banded rows</label></div>
+      {!okName && name ? <div className="mt-2 text-[12px] text-rose-600">Use letters, digits and underscores, start with a letter, and pick a name not already used.</div> : null}
+      {overlap ? <div className="mt-2 text-[12px] text-rose-600">That range overlaps another table.</div> : null}
+    </Modal>
+  );
+}
+function SlicerBar({ sheet, values, onToggle, onClear, onRemoveSlicer }) {
+  const items = [];
+  for (const t of sheet.tables || []) {
+    const g = tableGeom(t); if (!g) continue; const cols = tableColumns(sheet, values, t);
+    for (const c of t.slicers || []) {
+      const col = cols.find((x) => x.c === c); if (!col) continue;
+      const seen = new Map(); for (let r = g.dr1; r <= g.dr2; r++) { const k = tableRowKey(sheet, values, r, c); const v = values.get(A(r, c)); if (!seen.has(k)) seen.set(k, typeof v === "number" && col.date ? v : k); }
+      let keys = [...seen.keys()]; if (col.date) keys.sort((a, b) => seen.get(a) - seen.get(b)); else keys.sort(cmp);
+      items.push({ t, c, col, keys, sel: ((sheet.slice || {})[t.name] || {})[c] || [] });
+    }
+  }
+  if (!items.length) return null;
+  return (
+    <div className="hm-gutter flex items-start gap-3 overflow-x-auto border-b border-slate-200 bg-white py-1.5 dark:border-slate-800 dark:bg-slate-950 hm-scroll" aria-label="Slicers">
+      {items.map(({ t, c, col, keys, sel }) => (
+        <div key={t.name + c} className="shrink-0 rounded-lg border border-slate-200 px-2 py-1 dark:border-slate-700">
+          <div className="mb-1 flex items-center gap-1.5 text-[10.5px] font-semibold uppercase tracking-wider text-slate-500">{col.date ? <CalendarDays size={11} /> : <Filter size={11} />}{col.name.replace(/\s*\(.*?\)/g, "")}<span className="font-normal normal-case text-slate-400">· {t.name}</span>
+            {sel.length ? <button type="button" onClick={() => onClear(t.name, c)} className="ml-auto rounded px-1 text-[10.5px] normal-case text-amber-700 hover:bg-amber-50 dark:text-amber-400" aria-label="Clear slicer">Clear</button> : null}
+            <button type="button" onClick={() => onRemoveSlicer(t.name, c)} className={(sel.length ? "" : "ml-auto ") + "text-slate-300 hover:text-rose-600"} aria-label="Remove slicer"><X size={11} /></button></div>
+          <div className="flex max-w-[520px] flex-wrap gap-1">{keys.map((k) => { const on = sel.includes(k); return <button key={k} type="button" onClick={(e) => onToggle(t.name, c, k, e.ctrlKey || e.metaKey || e.shiftKey)} className={"rounded-md border px-2 py-0.5 text-[11.5px] " + (on ? "border-amber-500 bg-amber-100 font-semibold text-amber-900 dark:bg-amber-500/20 dark:text-amber-200" : sel.length ? "border-slate-200 text-slate-400 dark:border-slate-700" : "border-slate-200 text-slate-700 hover:border-amber-400 dark:border-slate-700 dark:text-slate-200")}>{k}</button>; })}</div>
+        </div>
+      ))}
+      <span className="shrink-0 self-center text-[11px] text-slate-400">Click to filter · Ctrl+click to pick several · only on your screen</span>
+    </div>
+  );
+}
+function TableFilterPopover({ x, y, sheet, values, table, c, onApply, onSort, onAddSlicer, onClose }) {
+  const g = tableGeom(table); const keys = []; const seen = new Set();
+  for (let r = g.dr1; r <= g.dr2; r++) { const k = tableRowKey(sheet, values, r, c); if (!seen.has(k)) { seen.add(k); keys.push(k); } }
+  keys.sort(cmp);
+  const cur = ((sheet.slice || {})[table.name] || {})[c] || [];
+  const [picked, setPicked] = useState(() => new Set(cur.length ? cur : keys)); const [q, setQ] = useState("");
+  const ref = useRef(null);
+  useEffect(() => { const close = (e) => { if (ref.current && !ref.current.contains(e.target)) onClose(); }; const key = (e) => { if (e.key === "Escape") onClose(); }; window.addEventListener("mousedown", close, true); window.addEventListener("keydown", key, true); return () => { window.removeEventListener("mousedown", close, true); window.removeEventListener("keydown", key, true); }; }, [onClose]);
+  const shown = keys.filter((k) => k.toLowerCase().includes(q.toLowerCase()));
+  return (
+    <div ref={ref} className="fixed z-[90] w-64 rounded-lg border border-slate-200 bg-white p-2 text-[12.5px] shadow-xl dark:border-slate-700 dark:bg-slate-900" style={{ left: Math.min(x, window.innerWidth - 270), top: Math.min(y, window.innerHeight - 380) }} role="dialog" aria-label="Filter column">
+      <button type="button" onClick={() => { onSort("asc"); onClose(); }} className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left hover:bg-amber-50 dark:hover:bg-slate-800"><ArrowDownAZ size={14} /> Sort A → Z / small → big</button>
+      <button type="button" onClick={() => { onSort("desc"); onClose(); }} className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left hover:bg-amber-50 dark:hover:bg-slate-800"><ArrowUpAZ size={14} /> Sort Z → A / big → small</button>
+      <button type="button" onClick={() => { onAddSlicer(); onClose(); }} className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left hover:bg-amber-50 dark:hover:bg-slate-800"><Filter size={14} /> Add a slicer for this column</button>
+      <div className="my-1 h-px bg-slate-200 dark:bg-slate-700" />
+      <input aria-label="Search values" id="tf-search" className={inputCls + " !h-7"} placeholder="Search" value={q} onChange={(e) => setQ(e.target.value)} autoFocus />
+      <label className="mt-1 flex items-center gap-2 px-1 py-1 font-semibold"><input type="checkbox" checked={picked.size === keys.length} onChange={(e) => setPicked(new Set(e.target.checked ? keys : []))} /> (Select all)</label>
+      <div className="max-h-48 overflow-auto hm-scroll">{shown.map((k) => <label key={k} className="flex items-center gap-2 px-1 py-0.5"><input type="checkbox" checked={picked.has(k)} onChange={(e) => { const n = new Set(picked); if (e.target.checked) n.add(k); else n.delete(k); setPicked(n); }} /> <span className="truncate">{k}</span></label>)}</div>
+      <div className="mt-2 flex justify-end gap-2"><Btn onClick={onClose}>Cancel</Btn><Btn primary disabled={!picked.size} onClick={() => { onApply(picked.size === keys.length ? [] : [...picked]); onClose(); }}>OK</Btn></div>
+    </div>
+  );
+}
+
+/* ---------- custom number formats ---------- */
+const NF_PRESETS = [
+  ['"₹"#,##,##0', "₹ Indian, no decimals"], ['"₹"#,##,##0.00', "₹ Indian, 2 decimals"], ['"₹"#,##,##0;[Red]-"₹"#,##,##0', "₹ with red negatives"], ['#,##0.00;[Red](#,##0.00)', "Accounting style (brackets)"],
+  ["0.0%", "Percent, 1 decimal"], ['0.0%;[Red]-0.0%', "Percent, red negatives"], ["dd-mmm-yyyy", "Date 29-Nov-2026"], ["ddd dd-mmm", "Day and date (Sun 29-Nov)"], ["mmm-yy", "Month (Nov-26)"],
+  ['[Green]▲ 0.0%;[Red]▼ 0.0%;0.0%', "Change arrows ▲ ▼"], ['0" rooms"', "Number with unit"], ['"₹"#,##0,"K"', "Thousands (₹12K)"],
+];
+function NumberFormatModal({ sample, current, onApply, onClose }) {
+  const [code, setCode] = useState(current || NF_PRESETS[0][0]);
+  const pv = (v) => { const r = formatCustom(v, code); return <span className={r.color && TEXT_COLORS[r.color] ? TEXT_COLORS[r.color] : ""}>{r.t}</span>; };
+  const s0 = typeof sample === "number" ? sample : 1234567.5;
+  return (
+    <Modal title="Custom number format" icon={Hash} onClose={onClose} width="max-w-xl" footer={<><Btn onClick={() => { onApply(null); onClose(); }}>Clear custom format</Btn><Btn primary onClick={() => { onApply(code); onClose(); }}>Apply</Btn></>}>
+      <Field label="Format code" hint='Sections: positive;negative;zero;text. Use "text" in quotes, [Red]/[Green]/[Blue] for colour, #,##,##0 for Indian grouping, 0.0% for percent, dd-mmm-yyyy for dates.'><input id="nf-code" className={inputCls + " font-mono"} value={code} onChange={(e) => setCode(e.target.value)} autoFocus /></Field>
+      <div className="mt-3 grid grid-cols-3 gap-2 rounded-md bg-slate-50 p-2.5 text-[13px] tabular-nums dark:bg-slate-800/60"><div><div className="text-[11px] text-slate-400">This cell</div>{pv(s0)}</div><div><div className="text-[11px] text-slate-400">Negative</div>{pv(-Math.abs(s0 || 1234))}</div><div><div className="text-[11px] text-slate-400">Zero</div>{pv(0)}</div></div>
+      <div className="mt-3 grid grid-cols-2 gap-1.5">{NF_PRESETS.map(([c, l]) => <button key={c} type="button" onClick={() => setCode(c)} className={"rounded-md border px-2 py-1.5 text-left text-[12px] " + (code === c ? "border-amber-500 bg-amber-50 dark:bg-amber-500/10" : "border-slate-200 hover:border-amber-400 dark:border-slate-700")}><div className="font-medium">{l}</div><div className="font-mono text-[11px] text-slate-400">{c}</div></button>)}</div>
+    </Modal>
+  );
+}
+const BORDER_PRESETS = [["all", "All borders"], ["outer", "Outside borders"], ["thickouter", "Thick outside"], ["bottom", "Bottom border"], ["thickbottom", "Thick bottom"], ["top", "Top border"], ["topbottom", "Top and bottom"], ["none", "No borders"]];
+
+/* ---------- name manager (named ranges, formulas, LAMBDA functions) ---------- */
+function NameManagerModal({ wb, sid, engine, onSave, onDelete, onClose }) {
+  const [name, setName] = useState(""); const [def, setDef] = useState("=LAMBDA(arr, occ, arr * occ)"); const [desc, setDesc] = useState("");
+  const list = Object.entries(wb.names || {}).sort((a, b) => a[0].localeCompare(b[0]));
+  const shName = (id) => (wb.sheets.find((s) => s.id === id) || {}).name || "?";
+  const valid = /^[A-Za-z_][A-Za-z0-9_.]*$/.test(name) && !/^[A-Za-z]{1,3}\d+$/.test(name) && !/^(TRUE|FALSE)$/i.test(name) && !FUNCS[name.toUpperCase()];
+  let preview = null; try { if (def.trim()) { const v = engine.evalFormulaText(def.trim().startsWith("=") ? def.trim() : "=" + def.trim(), sid); preview = isLambda(v) ? (v.lambda ? "Function of (" + v.params.join(", ") + ")" : "Function " + v.fnref) : showVal(v); } } catch (e) { preview = "—"; }
+  return (
+    <Modal title="Name Manager" icon={Tag} width="max-w-2xl" onClose={onClose}>
+      <p className="mb-3 text-[12.5px] text-slate-500">Names work in every formula. A name can point at a cell or range, hold a formula, or define your own function with LAMBDA, e.g. <code className="rounded bg-slate-100 px-1 dark:bg-slate-800">REVPAR = LAMBDA(arr, occ, arr*occ)</code> then <code className="rounded bg-slate-100 px-1 dark:bg-slate-800">=REVPAR(F2, E2)</code>.</p>
+      <div className="max-h-56 overflow-auto rounded-md border border-slate-200 dark:border-slate-700 hm-scroll">
+        <table className="w-full text-[12.5px]"><thead><tr className="bg-slate-50 text-left text-[11px] uppercase tracking-wider text-slate-500 dark:bg-slate-800"><th className="px-2 py-1.5">Name</th><th className="px-2 py-1.5">Refers to</th><th className="px-2 py-1.5">Value</th><th /></tr></thead>
+          <tbody>{list.map(([n, d]) => { let v; try { v = d.formula ? engine.evalFormulaText(d.formula, sid) : engine.evalFormulaText("=" + n, sid); } catch (e) { v = null; } return (
+            <tr key={n} className="border-t border-slate-100 dark:border-slate-800"><td className="px-2 py-1 font-mono font-semibold text-amber-700 dark:text-amber-400">{n}</td><td className="max-w-[260px] truncate px-2 py-1 font-mono text-[11.5px]" title={d.formula || ""}>{d.formula ? d.formula : quoteSheet(shName(d.sheet)) + "!" + d.ref}</td><td className="px-2 py-1 text-slate-500">{isLambda(v) ? "function" : showVal(v)}</td>
+              <td className="px-1 text-right"><button type="button" onClick={() => { setName(n); setDef(d.formula || "=" + quoteSheet(shName(d.sheet)) + "!" + d.ref); setDesc(d.desc || ""); }} className="rounded p-1 text-slate-400 hover:text-slate-700" aria-label={"Edit " + n}><Pencil size={13} /></button><button type="button" onClick={() => onDelete(n)} className="rounded p-1 text-slate-400 hover:text-rose-600" aria-label={"Delete " + n}><Trash2 size={13} /></button></td></tr>); })}</tbody></table>
+      </div>
+      <div className="mt-4 grid grid-cols-[180px_minmax(0,1fr)] gap-3">
+        <Field label="Name"><input id="nm-name" className={inputCls + " font-mono"} value={name} onChange={(e) => setName(e.target.value)} placeholder="NETREV" /></Field>
+        <Field label="Refers to" hint={preview ? "Result: " + preview : "A cell (='Management Summary'!B4), a formula, or =LAMBDA(…)"}><input id="nm-def" className={inputCls + " font-mono"} value={def} onChange={(e) => setDef(e.target.value)} /></Field>
+      </div>
+      <div className="mt-2"><Field label="Description (optional)"><input id="nm-desc" className={inputCls} value={desc} onChange={(e) => setDesc(e.target.value)} placeholder="Net revenue after OTA commission" /></Field></div>
+      <div className="mt-3 flex justify-end gap-2"><Btn primary disabled={!valid || !def.trim()} onClick={() => { onSave(name, def.trim().startsWith("=") ? def.trim() : "=" + def.trim(), desc); setName(""); }}><Check size={14} /> Save name</Btn></div>
+      {name && !valid ? <div className="mt-1 text-right text-[12px] text-rose-600">Names start with a letter, can't look like a cell (A1) and can't reuse a built-in function name.</div> : null}
+    </Modal>
+  );
+}
+
+/* ---------- forecast sheet ---------- */
+function ForecastModal({ sheet, values, defaults, onCreate, onClose }) {
+  const [tl, setTl] = useState(defaults.timeline || ""); const [vr, setVr] = useState(defaults.values || ""); const [periods, setPeriods] = useState("30"); const [season, setSeason] = useState("auto"); const [conf, setConf] = useState("0.95");
+  const gT = parseRangeA1(tl), gV = parseRangeA1(vr);
+  const ok = gT && gV && (gT.r2 - gT.r1) === (gV.r2 - gV.r1) && gT.r2 - gT.r1 >= 4 && +periods > 0 && +periods <= 730;
+  return (
+    <Modal title="Forecast Sheet" icon={LineIcon} onClose={onClose} footer={<><Btn onClick={onClose}>Cancel</Btn><Btn primary disabled={!ok} onClick={() => { onCreate({ tl: rangeA1(gT), vr: rangeA1(gV), periods: +periods, season: season === "auto" ? 1 : season === "none" ? 0 : +season, conf: +conf }); onClose(); }}><Plus size={14} /> Create forecast sheet</Btn></>}>
+      <p className="mb-3 text-[12.5px] text-slate-500">Exponential smoothing (FORECAST.ETS) with automatic seasonality, like Excel's Forecast Sheet. Dates should be evenly spaced (daily, weekly or monthly).</p>
+      <div className="grid grid-cols-2 gap-3">
+        <Field label="Timeline (dates)"><input id="fc-tl" className={inputCls} value={tl} onChange={(e) => setTl(e.target.value)} placeholder="A2:A120" /></Field>
+        <Field label="Values"><input id="fc-vr" className={inputCls} value={vr} onChange={(e) => setVr(e.target.value)} placeholder="B2:B120" /></Field>
+        <Field label="Periods to forecast"><input id="fc-n" className={inputCls} value={periods} onChange={(e) => setPeriods(e.target.value)} /></Field>
+        <Field label="Seasonality"><select id="fc-season" className={selectCls} value={season} onChange={(e) => setSeason(e.target.value)}><option value="auto">Detect automatically</option><option value="none">None</option><option value="7">Weekly (7)</option><option value="12">Monthly over a year (12)</option><option value="52">Weekly over a year (52)</option></select></Field>
+        <Field label="Confidence interval"><select id="fc-conf" className={selectCls} value={conf} onChange={(e) => setConf(e.target.value)}><option value="0.8">80%</option><option value="0.9">90%</option><option value="0.95">95%</option><option value="0.99">99%</option></select></Field>
+      </div>
+      {gT && gV && (gT.r2 - gT.r1) !== (gV.r2 - gV.r1) ? <div className="mt-2 text-[12px] text-rose-600">Timeline and values need the same number of rows.</div> : null}
+    </Modal>
+  );
+}
+
+/* ---------- solver ---------- */
+function runSolver(wb, spec) {
+  // spec: { sid, obj:{sid,r,c}, goal:"max"|"min"|"value", target, vars:[{sid,r,c,x0}], cons:[{sid,r,c,op,rhs:number|{sid,r,c}}], nonneg }
+  const keys = spec.vars.map((v) => keyOf(v.sid, v.r, v.c));
+  const lo = spec.vars.map(() => (spec.nonneg ? 0 : -Infinity)); const hi = spec.vars.map(() => Infinity);
+  spec.cons.forEach((c) => { const i = spec.vars.findIndex((v) => v.sid === c.sid && v.r === c.r && v.c === c.c); if (i >= 0 && typeof c.rhs === "number") { if (c.op === "<=") hi[i] = Math.min(hi[i], c.rhs); if (c.op === ">=") lo[i] = Math.max(lo[i], c.rhs); if (c.op === "=") { lo[i] = c.rhs; hi[i] = c.rhs; } } });
+  const clamp = (x) => x.map((v, i) => Math.min(hi[i], Math.max(lo[i], v)));
+  let evals = 0;
+  const evalAt = (x) => {
+    evals++; const ov = new Map(keys.map((k, i) => [k, String(x[i])])); const eng = createEngine(wb, ov);
+    const num = (ref) => { const v = eng.sheetValue(ref.sid, ref.r, ref.c); return typeof v === "number" ? v : NaN; };
+    const o = num(spec.obj); let viol = 0; const detail = [];
+    for (const c of spec.cons) { const lhs = num(c); const rhs = typeof c.rhs === "number" ? c.rhs : num(c.rhs); const d = c.op === "<=" ? Math.max(0, lhs - rhs) : c.op === ">=" ? Math.max(0, rhs - lhs) : Math.abs(lhs - rhs); viol += d * d; detail.push({ lhs, rhs, ok: d <= 1e-6 * Math.max(1, Math.abs(rhs)) }); }
+    return { o, viol, detail };
+  };
+  const x0 = clamp(spec.vars.map((v) => v.x0)); const base = evalAt(x0);
+  if (!Number.isFinite(base.o)) return { ok: false, message: "The objective cell doesn't return a number." };
+  const scale = Math.max(1, Math.abs(base.o)); const P = 1e4 * scale;
+  const score = (x) => { const r = evalAt(clamp(x)); if (!Number.isFinite(r.o)) return 1e300; const main = spec.goal === "max" ? -r.o : spec.goal === "min" ? r.o : (r.o - spec.target) ** 2 / scale; return main + P * r.viol / Math.max(1e-9, scale * 1e-4 + 1); };
+  const n = x0.length; let best = { x: x0, f: score(x0) };
+  for (let restart = 0; restart < 3 && evals < 2500; restart++) {
+    const start = restart === 0 ? x0 : best.x.map((v, i) => v + (Number.isFinite(hi[i]) && Number.isFinite(lo[i]) ? (Math.random() - 0.5) * (hi[i] - lo[i]) * 0.3 : (Math.random() - 0.5) * Math.max(1, Math.abs(v)) * 0.4));
+    let simplex = [start.slice()]; for (let i = 0; i < n; i++) { const p = start.slice(); const span = Number.isFinite(hi[i]) && Number.isFinite(lo[i]) ? (hi[i] - lo[i]) * 0.1 : Math.max(Math.abs(p[i]) * 0.1, 0.05); p[i] += span || 0.05; simplex.push(p); }
+    let fs = simplex.map(score);
+    for (let it = 0; it < 400 && evals < 2500; it++) {
+      const idx = fs.map((f, i) => i).sort((a, b) => fs[a] - fs[b]); simplex = idx.map((i) => simplex[i]); fs = idx.map((i) => fs[i]);
+      if (Math.abs(fs[n] - fs[0]) <= 1e-10 * (Math.abs(fs[0]) + 1e-12) && it > 20) break;
+      const cen = Array(n).fill(0); for (let i = 0; i < n; i++) for (let j = 0; j < n; j++) cen[j] += simplex[i][j] / n;
+      const xr = cen.map((c, j) => c + (c - simplex[n][j])); const fr = score(xr);
+      if (fr < fs[0]) { const xe = cen.map((c, j) => c + 2 * (c - simplex[n][j])); const fe = score(xe); if (fe < fr) { simplex[n] = xe; fs[n] = fe; } else { simplex[n] = xr; fs[n] = fr; } }
+      else if (fr < fs[n - 1]) { simplex[n] = xr; fs[n] = fr; }
+      else { const xc = cen.map((c, j) => c + 0.5 * (simplex[n][j] - c)); const fc2 = score(xc); if (fc2 < fs[n]) { simplex[n] = xc; fs[n] = fc2; } else { for (let i = 1; i <= n; i++) { simplex[i] = simplex[i].map((v, j) => simplex[0][j] + 0.5 * (v - simplex[0][j])); fs[i] = score(simplex[i]); } } }
+    }
+    const bi = fs.indexOf(Math.min(...fs)); if (fs[bi] < best.f) best = { x: simplex[bi], f: fs[bi] };
+  }
+  const xb = clamp(best.x); const res = evalAt(xb);
+  return { ok: true, x: xb, obj: res.o, before: base.o, feasible: res.detail.every((d) => d.ok), detail: res.detail, evals };
+}
+function SolverModal({ wb, sid, defaults, onApply, onSaveScenario, onClose }) {
+  const [obj, setObj] = useState(defaults.obj || ""); const [goal, setGoal] = useState("max"); const [target, setTarget] = useState(""); const [vars, setVars] = useState(defaults.vars || "");
+  const [cons, setCons] = useState(defaults.cons || [{ ref: "", op: "<=", rhs: "" }]); const [nonneg, setNonneg] = useState(true); const [res, setRes] = useState(null); const [busy, setBusy] = useState(false);
+  const expandRefs = (txt) => { const out = []; for (const part of String(txt).split(",").map((x) => x.trim()).filter(Boolean)) { const t = parseTargetRef(wb, part.split(":")[0], sid); const g2 = parseRangeA1(part.replace(/^.*!/, "")); if (!t) return null; if (g2 && part.includes(":")) { for (let r = g2.r1; r <= g2.r2; r++) for (let c = g2.c1; c <= g2.c2; c++) out.push({ sid: t.sid, r, c }); } else { const p = parseA1(t.addr); out.push({ sid: t.sid, r: p.r, c: p.c }); } } return out; };
+  const solve = () => {
+    const o = parseTargetRef(wb, obj, sid); const vs = expandRefs(vars);
+    if (!o) return setRes({ ok: false, message: "Objective must be a cell with a formula." }); if (!vs || !vs.length) return setRes({ ok: false, message: "Add the variable cells to change, e.g. B4:B6." });
+    for (const v of vs) { const shx = wb.sheets.find((s) => s.id === v.sid); const cl = shx.cells[A(v.r, v.c)]; if (cl && isFormula(cl.v)) return setRes({ ok: false, message: A(v.r, v.c) + " holds a formula. Variable cells must hold typed numbers." }); }
+    const cl = []; for (const c of cons) { if (!c.ref.trim()) continue; const refs = expandRefs(c.ref); if (!refs) return setRes({ ok: false, message: "Bad constraint cell " + c.ref }); const rhsN = parseLiteral(String(c.rhs).replace(/₹/g, "")); const rhsRef = typeof rhsN === "number" ? null : parseTargetRef(wb, c.rhs, sid); if (typeof rhsN !== "number" && !rhsRef) return setRes({ ok: false, message: "Constraint limit must be a number or a cell: " + c.rhs }); for (const r of refs) cl.push({ ...r, op: c.op, rhs: typeof rhsN === "number" ? rhsN : (() => { const p = parseA1(rhsRef.addr); return { sid: rhsRef.sid, r: p.r, c: p.c }; })() }); }
+    const op = parseA1(o.addr); const tg = parseLiteral(String(target).replace(/₹/g, ""));
+    if (goal === "value" && typeof tg !== "number") return setRes({ ok: false, message: "Enter the target value." });
+    setBusy(true); setRes(null);
+    setTimeout(() => { const spec = { sid, obj: { sid: o.sid, r: op.r, c: op.c }, goal, target: tg, vars: vs.map((v) => { const shx = wb.sheets.find((s) => s.id === v.sid); const lit = parseLiteral((shx.cells[A(v.r, v.c)] || {}).v); return { ...v, x0: typeof lit === "number" ? lit : 0 }; }), cons: cl, nonneg }; const r = runSolver(wb, spec); setRes({ ...r, spec }); setBusy(false); }, 30);
+  };
+  const shN = (id) => (wb.sheets.find((s) => s.id === id) || {}).name;
+  return (
+    <Modal title="Solver" icon={Target} width="max-w-2xl" onClose={onClose} footer={<><Btn onClick={onClose}>Close</Btn><Btn onClick={solve} disabled={busy}><Calculator size={14} /> {busy ? "Solving…" : "Solve"}</Btn>{res && res.ok ? <Btn onClick={() => onSaveScenario(res)}><Save size={14} /> Save as scenario</Btn> : null}<Btn primary disabled={!res || !res.ok} onClick={() => { onApply(res); onClose(); }}><Check size={14} /> Keep solution</Btn></>}>
+      <p className="mb-3 text-[12.5px] text-slate-500">Changes several input cells at once to maximise, minimise or hit a target, while respecting your constraints. Uses a Nelder–Mead search with penalties (like Solver's non-linear method).</p>
+      <div className="grid grid-cols-[minmax(0,1fr)_150px_minmax(0,1fr)] gap-3">
+        <Field label="Objective cell"><input id="sv-obj" className={inputCls} value={obj} onChange={(e) => setObj(e.target.value)} placeholder="B16" /></Field>
+        <Field label="Goal"><select id="sv-goal" className={selectCls} value={goal} onChange={(e) => setGoal(e.target.value)}><option value="max">Maximise</option><option value="min">Minimise</option><option value="value">Reach value</option></select></Field>
+        {goal === "value" ? <Field label="Target"><input id="sv-target" className={inputCls} value={target} onChange={(e) => setTarget(e.target.value)} /></Field> : <div />}
+      </div>
+      <div className="mt-3"><Field label="By changing cells" hint="Comma-separated cells or ranges, or Named Variables. Each must hold a typed number."><input id="sv-vars" className={inputCls} value={vars} onChange={(e) => setVars(e.target.value)} placeholder="B5, 'Portfolio Tracker'!F2:F11" /></Field></div>
+      <div className="mt-3"><div className="mb-1 text-[11px] font-semibold uppercase tracking-wider text-slate-500">Constraints</div>
+        {cons.map((c, i) => (<div key={i} className="mb-1.5 flex gap-2"><input aria-label="Constraint cell" className={inputCls} value={c.ref} onChange={(e) => setCons(cons.map((x, j) => (j === i ? { ...x, ref: e.target.value } : x)))} placeholder="B5" /><select aria-label="Constraint operator" className={selectCls + " !w-20"} value={c.op} onChange={(e) => setCons(cons.map((x, j) => (j === i ? { ...x, op: e.target.value } : x)))}><option>{"<="}</option><option>{">="}</option><option>=</option></select><input aria-label="Constraint limit" className={inputCls} value={c.rhs} onChange={(e) => setCons(cons.map((x, j) => (j === i ? { ...x, rhs: e.target.value } : x)))} placeholder="0.9 or C5" /><button type="button" onClick={() => setCons(cons.filter((_, j) => j !== i))} className="px-1 text-slate-400 hover:text-rose-600" aria-label="Remove constraint"><X size={14} /></button></div>))}
+        <div className="flex items-center gap-4"><button type="button" onClick={() => setCons([...cons, { ref: "", op: "<=", rhs: "" }])} className="text-[12px] font-semibold text-amber-700 hover:underline dark:text-amber-400">+ Add constraint</button><label className="inline-flex items-center gap-1.5 text-[12.5px]"><input type="checkbox" checked={nonneg} onChange={(e) => setNonneg(e.target.checked)} /> Variables can't go below zero</label></div>
+      </div>
+      {res ? (res.ok ? (
+        <div className={"mt-4 rounded-lg border p-3 " + (res.feasible ? "border-emerald-200 bg-emerald-50 dark:border-emerald-800 dark:bg-emerald-900/20" : "border-amber-200 bg-amber-50 dark:border-amber-800 dark:bg-amber-900/20")}>
+          <div className="text-[12.5px] font-semibold">{res.feasible ? "Solution found" : "Best found, but some constraints are not met"} · {res.evals} evaluations</div>
+          <div className="mt-1 text-[13px]">Objective: {formatValue(res.before)} → <b className="font-display text-[16px] tabular-nums">{formatValue(+res.obj.toPrecision(10))}</b></div>
+          <div className="mt-1 grid grid-cols-2 gap-x-4 text-[12px] tabular-nums sm:grid-cols-3">{res.spec.vars.map((v, i) => <div key={i}><span className="font-mono text-slate-500">{v.sid === sid ? "" : shN(v.sid) + "!"}{A(v.r, v.c)}</span> {formatValue(+v.x0.toPrecision(8))} → <b>{formatValue(+res.x[i].toPrecision(8))}</b></div>)}</div>
+        </div>) : <div className="mt-4 flex items-start gap-2 rounded-lg bg-rose-50 p-3 text-[12.5px] text-rose-800 dark:bg-rose-900/30 dark:text-rose-300"><AlertTriangle size={15} className="mt-0.5 shrink-0" />{res.message}</div>) : null}
+    </Modal>
+  );
+}
+
+/* ---------- data table ---------- */
+function DataTableModal({ defaults, onInsert, onClose }) {
+  const [res, setRes] = useState(defaults.result || ""); const [in1, setIn1] = useState(defaults.input || ""); const [v1, setV1] = useState("0.6, 0.65, 0.7, 0.75, 0.8, 0.85, 0.9"); const [in2, setIn2] = useState(""); const [v2, setV2] = useState("");
+  const arr = (txt, col) => { const items = txt.split(",").map((x) => x.trim()).filter(Boolean).map((x) => { const n = parseLiteral(x.replace(/₹/g, "")); return typeof n === "number" ? String(n) : '"' + x.replace(/"/g, '""') + '"'; }); return "{" + items.join(col ? ";" : ",") + "}"; };
+  const formula = res && in1 && v1 ? `=DATATABLE(${res},${in1},${arr(v1, true)}${in2 && v2 ? "," + in2 + "," + arr(v2, false) : ""})` : "";
+  return (
+    <Modal title="What-If Data Table" icon={Table2} onClose={onClose} footer={<><Btn onClick={onClose}>Cancel</Btn><Btn primary disabled={!formula} onClick={() => { onInsert(formula); onClose(); }}><ArrowDownToLine size={14} /> Insert at selected cell</Btn></>}>
+      <p className="mb-3 text-[12.5px] text-slate-500">Shows the result formula for every value of one input, or every combination of two. It's a live formula (DATATABLE) that spills, so it updates when the model changes.</p>
+      <div className="grid grid-cols-2 gap-3">
+        <Field label="Result cell (formula)"><input id="dt-res" className={inputCls} value={res} onChange={(e) => setRes(e.target.value)} placeholder="B16" /></Field>
+        <div />
+        <Field label="Input cell 1 (down the rows)"><input id="dt-in1" className={inputCls} value={in1} onChange={(e) => setIn1(e.target.value)} placeholder="B5" /></Field>
+        <Field label="Values for input 1"><input id="dt-v1" className={inputCls} value={v1} onChange={(e) => setV1(e.target.value)} /></Field>
+        <Field label="Input cell 2 (across, optional)"><input id="dt-in2" className={inputCls} value={in2} onChange={(e) => setIn2(e.target.value)} placeholder="B4" /></Field>
+        <Field label="Values for input 2"><input id="dt-v2" className={inputCls} value={v2} onChange={(e) => setV2(e.target.value)} placeholder="0.15, 0.18, 0.2" /></Field>
+      </div>
+      {formula ? <code className="mt-3 block break-all rounded bg-slate-50 px-2 py-1.5 font-mono text-[11.5px] text-sky-800 dark:bg-slate-800 dark:text-sky-300">{formula}</code> : null}
+    </Modal>
+  );
+}
+
+/* ---------- scenario manager ---------- */
+function ScenarioModal({ wb, sid, engine, onSave, onApply, onDelete, onSummary, onClose }) {
+  const [name, setName] = useState(""); const [cells, setCells] = useState("B4, B5, B6"); const [results, setResults] = useState("B10, B11, B13, B16");
+  const list = wb.scenarios || [];
+  const capture = () => { const out = []; for (const part of cells.split(",").map((x) => x.trim()).filter(Boolean)) { const t = parseTargetRef(wb, part, sid); if (!t) return null; const shx = wb.sheets.find((s) => s.id === t.sid); out.push({ sid: t.sid, addr: t.addr, v: String((shx.cells[t.addr] || {}).v ?? "") }); } return out; };
+  const cap = capture();
+  return (
+    <Modal title="Scenario Manager" icon={Layers} width="max-w-2xl" onClose={onClose}>
+      <p className="mb-3 text-[12.5px] text-slate-500">Save sets of input values (Base, Peak season, Monsoon) and switch between them, or compare them side by side in a summary sheet.</p>
+      {list.length ? <div className="mb-4 space-y-1.5">{list.map((sc) => (
+        <div key={sc.id} className="flex items-center gap-2 rounded-md border border-slate-200 px-2.5 py-1.5 text-[12.5px] dark:border-slate-700"><span className="font-semibold">{sc.name}</span><span className="text-slate-400">{sc.cells.map((c) => c.addr + "=" + c.v).join(", ")}</span>
+          <span className="ml-auto flex gap-1"><Btn onClick={() => onApply(sc)}>Show</Btn><button type="button" onClick={() => onDelete(sc.id)} className="rounded p-1.5 text-slate-400 hover:text-rose-600" aria-label={"Delete " + sc.name}><Trash2 size={13} /></button></span></div>))}</div> : <p className="mb-4 text-[12.5px] text-slate-500">No scenarios yet.</p>}
+      <div className="grid grid-cols-2 gap-3">
+        <Field label="Scenario name"><input id="sc-name" className={inputCls} value={name} onChange={(e) => setName(e.target.value)} placeholder="Peak season" /></Field>
+        <Field label="Changing cells" hint="Their current values are saved."><input id="sc-cells" className={inputCls} value={cells} onChange={(e) => setCells(e.target.value)} /></Field>
+      </div>
+      <div className="mt-2 flex justify-end"><Btn primary disabled={!name.trim() || !cap || !cap.length} onClick={() => { onSave({ id: uid(), name: name.trim(), cells: cap }); setName(""); }}><Save size={14} /> Save current values as scenario</Btn></div>
+      {list.length ? <div className="mt-4 border-t border-slate-200 pt-3 dark:border-slate-700"><Field label="Result cells for the summary"><input id="sc-results" className={inputCls} value={results} onChange={(e) => setResults(e.target.value)} /></Field><div className="mt-2 flex justify-end"><Btn onClick={() => onSummary(results)}><FilePlus2 size={14} /> Create scenario summary sheet</Btn></div></div> : null}
+    </Modal>
+  );
+}
+
+/* ---------- transform steps (Power Query style) ---------- */
+const TX_STEPS = [["removeCols", "Remove columns"], ["keepCols", "Keep only columns"], ["rename", "Rename column"], ["filter", "Filter rows"], ["type", "Change type"], ["trim", "Trim text"], ["replace", "Replace values"], ["split", "Split column"], ["unpivot", "Unpivot other columns"], ["groupBy", "Group by"], ["merge", "Merge with another table"], ["sort", "Sort"], ["dedupe", "Remove duplicates"], ["addCol", "Add custom column"]];
+function txSource(wb, engine, src) {
+  const sh = wb.sheets.find((s) => s.id === src.sid); if (!sh) return { head: [], rows: [], error: "Source sheet not found" };
+  let g; if (src.table) { const t = (sh.tables || []).find((x) => x.name === src.table); g = t && parseRangeA1(t.range); } else g = parseRangeA1(src.range);
+  if (!g) return { head: [], rows: [], error: "Source range not found" };
+  const vals = []; for (let r = g.r1; r <= g.r2; r++) { const row = []; for (let c = g.c1; c <= g.c2; c++) { const v = engine.sheetValue(sh.id, r, c); row.push(isSpark(v) || isErr(v) ? (isErr(v) ? v.err : null) : v); } vals.push(row); }
+  const head = vals[0].map((h, i) => toStr(h) || "Column" + (i + 1)); return { head, rows: vals.slice(1).filter((r) => r.some((v) => v !== null && v !== "")) };
+}
+function runTransform(wb, engine, q) {
+  let { head, rows, error } = txSource(wb, engine, q.source); if (error) return { head: [], rows: [], error, failedAt: -1 };
+  const ci = (n) => { const i = head.findIndex((h) => h.toLowerCase() === String(n).toLowerCase()); if (i < 0) throw new Error("No column \"" + n + "\""); return i; };
+  for (let k = 0; k < q.steps.length; k++) {
+    const st = q.steps[k];
+    try {
+      switch (st.type) {
+        case "removeCols": { const drop = new Set(st.cols.map(ci)); head = head.filter((_, i) => !drop.has(i)); rows = rows.map((r) => r.filter((_, i) => !drop.has(i))); break; }
+        case "keepCols": { const keep = st.cols.map(ci); head = keep.map((i) => head[i]); rows = rows.map((r) => keep.map((i) => r[i])); break; }
+        case "rename": { head = head.map((h, i) => (i === ci(st.col) ? st.to : h)); break; }
+        case "filter": { const i = ci(st.col); const f = makeCriterion((st.op === "=" ? "" : st.op === "contains" ? "=" : st.op) + (st.op === "contains" ? "*" + st.value + "*" : st.value)); rows = rows.filter((r) => f(r[i])); break; }
+        case "type": { const i = ci(st.col); rows = rows.map((r) => { const o = [...r]; const v = o[i]; o[i] = st.to === "number" ? (typeof v === "number" ? v : typeof parseLiteral(toStr(v)) === "number" ? parseLiteral(toStr(v)) : null) : st.to === "date" ? (() => { const d = toDate(v); return isErr(d) ? null : d; })() : toStr(v); return o; }); break; }
+        case "trim": { rows = rows.map((r) => r.map((v) => (typeof v === "string" ? v.trim().replace(/\s+/g, " ") : v))); break; }
+        case "replace": { const i = ci(st.col); rows = rows.map((r) => { const o = [...r]; if (toStr(o[i]) === st.find) o[i] = parseLiteral(st.with) ?? st.with; else if (typeof o[i] === "string" && st.find && o[i].includes(st.find)) o[i] = o[i].split(st.find).join(st.with); return o; }); break; }
+        case "split": { const i = ci(st.col); const parts = rows.map((r) => toStr(r[i]).split(st.delim || ",").map((x) => x.trim())); const n = Math.max(1, ...parts.map((p) => p.length)); const names = Array.from({ length: n }, (_, j) => head[i] + "." + (j + 1)); head = [...head.slice(0, i), ...names, ...head.slice(i + 1)]; rows = rows.map((r, k2) => [...r.slice(0, i), ...Array.from({ length: n }, (_, j) => (parts[k2][j] !== undefined ? parseLiteral(parts[k2][j]) ?? "" : null)), ...r.slice(i + 1)]); break; }
+        case "unpivot": { const keep = st.cols.map(ci); const others = head.map((_, i) => i).filter((i) => !keep.includes(i)); const out = []; for (const r of rows) for (const o of others) out.push([...keep.map((i) => r[i]), head[o], r[o]]); head = [...keep.map((i) => head[i]), st.attr || "Attribute", st.val || "Value"]; rows = out; break; }
+        case "groupBy": { const keys = st.keys.map(ci); const vi = ci(st.col); const groups = new Map(); for (const r of rows) { const k2 = keys.map((i) => toStr(r[i])).join("\u0001"); if (!groups.has(k2)) groups.set(k2, { k: keys.map((i) => r[i]), v: [] }); groups.get(k2).v.push(r[vi]); } const agg = (l) => { const n2 = l.filter((x) => typeof x === "number"); return st.fn === "count" ? l.length : !n2.length ? null : st.fn === "avg" ? n2.reduce((a, b) => a + b, 0) / n2.length : st.fn === "min" ? Math.min(...n2) : st.fn === "max" ? Math.max(...n2) : n2.reduce((a, b) => a + b, 0); }; head = [...keys.map((i) => head[i]), st.as || st.fn + " of " + head[vi]]; rows = [...groups.values()].map((g2) => [...g2.k, agg(g2.v)]); break; }
+        case "merge": { const other = runTransform(wb, engine, { source: st.with, steps: [] }); if (other.error) throw new Error(other.error); const li = ci(st.left); const ri = other.head.findIndex((h) => h.toLowerCase() === String(st.right).toLowerCase()); if (ri < 0) throw new Error("No column \"" + st.right + "\" in the other table"); const take = (st.cols && st.cols.length ? st.cols : other.head.filter((_, i) => i !== ri)).map((n2) => other.head.findIndex((h) => h.toLowerCase() === n2.toLowerCase())).filter((i) => i >= 0); const idx = new Map(); for (const r of other.rows) { const k2 = toStr(r[ri]).toLowerCase(); if (!idx.has(k2)) idx.set(k2, r); } head = [...head, ...take.map((i) => other.head[i])]; rows = rows.map((r) => { const m = idx.get(toStr(r[li]).toLowerCase()); return [...r, ...take.map((i) => (m ? m[i] : null))]; }); break; }
+        case "sort": { const i = ci(st.col); rows = [...rows].sort((a, b) => cmp(a[i], b[i]) * (st.dir === "desc" ? -1 : 1)); break; }
+        case "dedupe": { const seen = new Set(); rows = rows.filter((r) => { const k2 = r.map(toStr).join("\u0001").toLowerCase(); if (seen.has(k2)) return false; seen.add(k2); return true; }); break; }
+        case "addCol": { const out = []; for (const r of rows) { let f = st.formula.replace(/^=/, ""); f = f.replace(/\[([^\]]+)\]/g, (m, n2) => { const v = r[ci(n2)]; return typeof v === "number" ? String(v) : typeof v === "boolean" ? (v ? "TRUE" : "FALSE") : '"' + toStr(v).replace(/"/g, '""') + '"'; }); const v = engine.evalFormulaText("=" + f, q.source.sid); out.push([...r, isErr(v) ? v.err : isArr(v) ? v[0][0] : v]); } head = [...head, st.name || "Custom"]; rows = out; break; }
+        default: break;
+      }
+    } catch (e) { return { head, rows, error: (e && e.message) || String(e), failedAt: k }; }
+  }
+  return { head, rows };
+}
+function TransformModal({ wb, engine, sid, initial, onLoad, onClose }) {
+  const sheetsTables = wb.sheets.flatMap((s) => (s.tables || []).map((t) => ({ sid: s.id, table: t.name, label: t.name + " (" + s.name + ")" })));
+  const [q, setQ] = useState(initial || { source: sheetsTables[0] ? { sid: sheetsTables[0].sid, table: sheetsTables[0].table } : { sid, range: "A1:D10" }, steps: [] });
+  const [adding, setAdding] = useState("filter"); const [form, setForm] = useState({});
+  const out = useMemo(() => runTransform(wb, engine, q), [wb, engine, q]);
+  const srcHead = useMemo(() => runTransform(wb, engine, { ...q, steps: q.steps.slice(0, q.steps.length) }).head, [wb, engine, q]);
+  const cols = out.head;
+  const f = (k, v) => setForm((o) => ({ ...o, [k]: v }));
+  const colPick = (k, label) => <Field label={label}><select aria-label={label} className={selectCls} value={form[k] || ""} onChange={(e) => f(k, e.target.value)}><option value="">—</option>{cols.map((h) => <option key={h}>{h}</option>)}</select></Field>;
+  const multiPick = (k, label) => <Field label={label}><div className="flex max-h-24 flex-wrap gap-1 overflow-auto">{cols.map((h) => { const on = (form[k] || []).includes(h); return <button key={h} type="button" onClick={() => f(k, on ? form[k].filter((x) => x !== h) : [...(form[k] || []), h])} className={"rounded-full px-2 py-0.5 text-[11.5px] " + (on ? "bg-slate-900 text-white dark:bg-amber-500 dark:text-slate-950" : "bg-slate-100 dark:bg-slate-800")}>{h}</button>; })}</div></Field>;
+  const addStep = () => {
+    const st = { type: adding, ...form };
+    if (adding === "merge") { const t = sheetsTables.find((x) => x.label === form.withLabel); if (!t) return; st.with = { sid: t.sid, table: t.table }; delete st.withLabel; }
+    setQ({ ...q, steps: [...q.steps, st] }); setForm({});
+  };
+  const label = (st) => { const n = (TX_STEPS.find((x) => x[0] === st.type) || [0, st.type])[1]; const d = st.cols ? st.cols.join(", ") : st.col ? st.col + (st.op ? " " + st.op + " " + st.value : st.to ? " → " + st.to : "") : st.keys ? st.keys.join(", ") + " · " + st.fn + " " + st.col : st.formula ? st.name + " = " + st.formula : ""; return n + (d ? ": " + d : ""); };
+  return (
+    <Modal title="Transform data (Power Query style)" icon={Workflow} width="max-w-5xl" onClose={onClose} footer={<><Btn onClick={onClose}>Close</Btn><Btn primary disabled={!!out.error || !out.rows.length} onClick={() => { onLoad(q, out); onClose(); }}><FilePlus2 size={14} /> {initial ? "Refresh sheet" : "Load to new sheet"}</Btn></>}>
+      <div className="grid gap-4 md:grid-cols-[300px_minmax(0,1fr)]">
+        <div className="space-y-3">
+          <Field label="Source"><select id="tx-src" className={selectCls} value={q.source.table ? "t:" + q.source.table : "r"} onChange={(e) => { const v = e.target.value; if (v === "r") setQ({ ...q, source: { sid, range: q.source.range || "A1:D10" } }); else { const t = sheetsTables.find((x) => "t:" + x.table === v); setQ({ ...q, source: { sid: t.sid, table: t.table } }); } }}>{sheetsTables.map((t) => <option key={t.table} value={"t:" + t.table}>Table {t.label}</option>)}<option value="r">Range on this sheet…</option></select></Field>
+          {!q.source.table ? <Field label="Range (with headers)"><input id="tx-range" className={inputCls} value={q.source.range || ""} onChange={(e) => setQ({ ...q, source: { sid, range: e.target.value } })} /></Field> : null}
+          <div><div className="mb-1 text-[11px] font-semibold uppercase tracking-wider text-slate-500">Applied steps</div>
+            <ol className="space-y-1">{q.steps.map((st, i) => <li key={i} className={"flex items-center gap-1.5 rounded border px-2 py-1 text-[12px] " + (out.failedAt === i ? "border-rose-400 bg-rose-50 dark:bg-rose-900/20" : "border-slate-200 dark:border-slate-700")}><span className="text-slate-400">{i + 1}.</span><span className="min-w-0 flex-1 truncate">{label(st)}</span><button type="button" aria-label="Move up" disabled={!i} onClick={() => { const s2 = [...q.steps]; [s2[i - 1], s2[i]] = [s2[i], s2[i - 1]]; setQ({ ...q, steps: s2 }); }} className="text-slate-400 disabled:opacity-30">↑</button><button type="button" aria-label="Remove step" onClick={() => setQ({ ...q, steps: q.steps.filter((_, j) => j !== i) })} className="text-slate-400 hover:text-rose-600"><X size={12} /></button></li>)}{!q.steps.length ? <li className="text-[12px] text-slate-400">No steps yet.</li> : null}</ol></div>
+          <div className="rounded-md border border-slate-200 p-2 dark:border-slate-700">
+            <Field label="Add step"><select id="tx-step" className={selectCls} value={adding} onChange={(e) => { setAdding(e.target.value); setForm({}); }}>{TX_STEPS.map(([k, l]) => <option key={k} value={k}>{l}</option>)}</select></Field>
+            <div className="mt-2 space-y-2">
+              {["removeCols", "keepCols", "unpivot"].includes(adding) ? multiPick("cols", adding === "unpivot" ? "Keep these columns" : "Columns") : null}
+              {["rename", "filter", "type", "replace", "split", "sort"].includes(adding) ? colPick("col", "Column") : null}
+              {adding === "rename" ? <Field label="New name"><input aria-label="New name" className={inputCls} value={form.to || ""} onChange={(e) => f("to", e.target.value)} /></Field> : null}
+              {adding === "filter" ? <div className="flex gap-2"><select aria-label="Operator" className={selectCls + " !w-28"} value={form.op || "="} onChange={(e) => f("op", e.target.value)}>{["=", "<>", ">", "<", ">=", "<=", "contains"].map((o) => <option key={o}>{o}</option>)}</select><input aria-label="Value" className={inputCls} value={form.value || ""} onChange={(e) => f("value", e.target.value)} /></div> : null}
+              {adding === "type" ? <select aria-label="Type" className={selectCls} value={form.to || "number"} onChange={(e) => f("to", e.target.value)}><option value="number">Number</option><option value="text">Text</option><option value="date">Date</option></select> : null}
+              {adding === "replace" ? <div className="flex gap-2"><input aria-label="Find" className={inputCls} placeholder="Find" value={form.find || ""} onChange={(e) => f("find", e.target.value)} /><input aria-label="Replace with" className={inputCls} placeholder="Replace with" value={form.with || ""} onChange={(e) => f("with", e.target.value)} /></div> : null}
+              {adding === "split" ? <input aria-label="Delimiter" className={inputCls} placeholder="Delimiter, e.g. ," value={form.delim || ""} onChange={(e) => f("delim", e.target.value)} /> : null}
+              {adding === "sort" ? <select aria-label="Direction" className={selectCls} value={form.dir || "asc"} onChange={(e) => f("dir", e.target.value)}><option value="asc">Ascending</option><option value="desc">Descending</option></select> : null}
+              {adding === "groupBy" ? <>{multiPick("keys", "Group by")}{colPick("col", "Value column")}<select aria-label="Aggregate" className={selectCls} value={form.fn || "sum"} onChange={(e) => f("fn", e.target.value)}>{["sum", "avg", "count", "min", "max"].map((x) => <option key={x}>{x}</option>)}</select></> : null}
+              {adding === "merge" ? <><Field label="Other table"><select aria-label="Other table" className={selectCls} value={form.withLabel || ""} onChange={(e) => f("withLabel", e.target.value)}><option value="">—</option>{sheetsTables.map((t) => <option key={t.label}>{t.label}</option>)}</select></Field>{colPick("left", "Match this column")}<Field label="…to column in other table"><input aria-label="Other key" className={inputCls} value={form.right || ""} onChange={(e) => f("right", e.target.value)} /></Field></> : null}
+              {adding === "addCol" ? <><input aria-label="Column name" className={inputCls} placeholder="Column name" value={form.name || ""} onChange={(e) => f("name", e.target.value)} /><input aria-label="Formula" className={inputCls + " font-mono"} placeholder="=[Rooms]*[Occupancy %]*30" value={form.formula || ""} onChange={(e) => f("formula", e.target.value)} /></> : null}
+              <Btn onClick={addStep} className="w-full"><Plus size={13} /> Add step</Btn>
+            </div>
+          </div>
+        </div>
+        <div className="min-w-0">
+          {out.error ? <div className="mb-2 flex items-start gap-2 rounded-md bg-rose-50 p-2 text-[12.5px] text-rose-800 dark:bg-rose-900/30 dark:text-rose-300"><AlertTriangle size={14} className="mt-0.5 shrink-0" />{out.failedAt >= 0 ? "Step " + (out.failedAt + 1) + ": " : ""}{out.error}</div> : null}
+          <div className="mb-1 text-[11.5px] text-slate-500">Preview · {out.rows.length} rows × {out.head.length} columns{out.rows.length > 60 ? " (first 60 shown)" : ""}</div>
+          <div className="max-h-[52vh] overflow-auto rounded-md border border-slate-200 dark:border-slate-700 hm-scroll"><table className="w-full text-[12px] tabular-nums"><thead><tr className="sticky top-0 bg-slate-100 dark:bg-slate-800">{out.head.map((h) => <th key={h} className="whitespace-nowrap px-2 py-1 text-left font-semibold">{h}</th>)}</tr></thead><tbody>{out.rows.slice(0, 60).map((r, i) => <tr key={i} className="border-t border-slate-100 dark:border-slate-800">{r.map((v, j) => <td key={j} className="whitespace-nowrap px-2 py-0.5">{formatValue(v)}</td>)}</tr>)}</tbody></table></div>
+        </div>
+      </div>
+    </Modal>
+  );
+}
+
+/* ---------- flash fill ---------- */
+function flashFillPrograms(examples) {
+  // examples: [{src:[strings], out}] → list of programs (arrays of atoms) consistent with all examples
+  const atomsFor = (src) => {
+    const atoms = [];
+    src.forEach((s, ci) => {
+      if (!s) return; const words = s.split(/[^A-Za-z0-9]+/).filter(Boolean);
+      const add = (kind, i, text) => { atoms.push({ ci, kind, i, cs: "as", text }); atoms.push({ ci, kind, i, cs: "up", text: text.toUpperCase() }); atoms.push({ ci, kind, i, cs: "lo", text: text.toLowerCase() }); atoms.push({ ci, kind, i, cs: "pr", text: text.charAt(0).toUpperCase() + text.slice(1).toLowerCase() }); };
+      add("all", 0, s);
+      words.forEach((w, i) => { add("word", i, w); add("wordR", words.length - 1 - i, w); add("init", i, w.charAt(0)); });
+    });
+    return atoms;
+  };
+  const apply = (atom, src) => { const s = src[atom.ci]; if (!s) return null; const words = s.split(/[^A-Za-z0-9]+/).filter(Boolean); let t; if (atom.kind === "all") t = s; else if (atom.kind === "word") t = words[atom.i]; else if (atom.kind === "wordR") t = words[words.length - 1 - atom.i]; else t = words[atom.i] && words[atom.i].charAt(0); if (t === undefined || t === null) return null; return atom.cs === "up" ? t.toUpperCase() : atom.cs === "lo" ? t.toLowerCase() : atom.cs === "pr" ? t.charAt(0).toUpperCase() + t.slice(1).toLowerCase() : t; };
+  const ex0 = examples[0]; const atoms = atomsFor(ex0.src); const progs = []; const out = ex0.out;
+  const dfs = (pos, prog) => {
+    if (progs.length > 400) return; if (pos === out.length) { progs.push(prog); return; }
+    const cands = atoms.filter((a) => a.text && out.startsWith(a.text, pos)).sort((a, b) => b.text.length - a.text.length).slice(0, 6);
+    for (const a of cands) dfs(pos + a.text.length, [...prog, a]);
+    // literal: extend through non-alphanumeric run, or single char
+    const m = /^[^A-Za-z0-9]+/.exec(out.slice(pos)); const lit = m ? m[0] : out[pos];
+    if (!cands.length || m) { const last = prog[prog.length - 1]; if (last && last.lit) dfs(pos + lit.length, [...prog.slice(0, -1), { lit: last.lit + lit }]); else dfs(pos + lit.length, [...prog, { lit }]); }
+  };
+  dfs(0, []);
+  const run = (prog, src) => { let s = ""; for (const a of prog) { if (a.lit !== undefined) s += a.lit; else { const t = apply(a, src); if (t === null) return null; s += t; } } return s; };
+  const good = progs.filter((p) => examples.every((ex) => run(p, ex.src) === ex.out));
+  good.sort((a, b) => a.filter((x) => x.lit !== undefined).reduce((n, x) => n + x.lit.length, 0) - b.filter((x) => x.lit !== undefined).reduce((n, x) => n + x.lit.length, 0) || a.length - b.length);
+  return { prog: good[0] || null, run };
+}
+
+/* ---------- python in cells (Pyodide, served from the artifact's own files) ---------- */
+const PY_LB = "⏎";
+/* Artifacts don't serve .zip/.whl files, so Python's standard library and packages are published as base64 text parts and decoded here. */
+const PY = { state: new Map(), loading: null, pkgs: null, listeners: new Set(), status: "idle", b64: {"python_stdlib.zip": ["python_stdlib.zip.b64.1.txt"], "numpy-1.26.4-cp312-cp312-pyodide_2024_0_wasm32.whl": ["numpy.whl.b64.1.txt", "numpy.whl.b64.2.txt"], "pandas-2.2.0-cp312-cp312-pyodide_2024_0_wasm32.whl": ["pandas.whl.b64.1.txt", "pandas.whl.b64.2.txt", "pandas.whl.b64.3.txt", "pandas.whl.b64.4.txt"], "python_dateutil-2.9.0.post0-py2.py3-none-any.whl": ["dateutil.whl.b64.1.txt"], "pytz-2024.1-py2.py3-none-any.whl": ["pytz.whl.b64.1.txt"], "six-1.16.0-py2.py3-none-any.whl": ["six.whl.b64.1.txt"]} };
+const b64ToBytes = (txt) => { const bin = atob(txt); const out = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i); return out; };
+const PY_PRELUDE = `
+import json
+def xl(ref, headers=False):
+    data = __xl_inputs[ref]
+    data = [list(r) for r in data]
+    if len(data) == 1 and len(data[0]) == 1:
+        return data[0][0]
+    try:
+        import pandas as pd
+        if headers:
+            return pd.DataFrame(data[1:], columns=[str(c) for c in data[0]])
+        return pd.DataFrame(data)
+    except ImportError:
+        return data
+def __cell(x):
+    if x is None or isinstance(x, (bool, int, float, str)):
+        if isinstance(x, float) and x != x:
+            return None
+        return x
+    try:
+        import numpy as np
+        if isinstance(x, np.generic):
+            return __cell(x.item())
+    except ImportError:
+        pass
+    return str(x)
+def __to_grid(v):
+    try:
+        import pandas as pd
+        if isinstance(v, pd.DataFrame):
+            return [[__cell(c) for c in v.columns]] + [[__cell(x) for x in row] for row in v.astype(object).values.tolist()]
+        if isinstance(v, pd.Series):
+            return [[__cell(x)] for x in v.astype(object).tolist()]
+    except ImportError:
+        pass
+    try:
+        import numpy as np
+        if isinstance(v, np.ndarray):
+            v = v.tolist()
+    except ImportError:
+        pass
+    if isinstance(v, (list, tuple)):
+        if len(v) and isinstance(v[0], (list, tuple)):
+            return [[__cell(x) for x in r] for r in v]
+        return [[__cell(x)] for x in v]
+    if isinstance(v, dict):
+        return [[__cell(k), __cell(x)] for k, x in v.items()]
+    return __cell(v)
+`;
+function pyNotify() { for (const f of PY.listeners) { try { f(); } catch (e) { /* ignore */ } } }
+function pyLoad() {
+  if (PY.loading) return PY.loading;
+  PY.status = "loading"; pyNotify();
+  PY.loading = (async () => {
+    const base = new URL("pyodide/", document.baseURI).href;
+    if (!window.__hmFetchPatched) {
+      const orig = window.fetch.bind(window);
+      window.fetch = async (input, init) => {
+        const url = typeof input === "string" ? input : input ? String(input.url || input.href || input) : "";
+        const m = /([^/?#]+\.(?:whl|zip))(?:[?#].*)?$/.exec(url || ""); const parts = m && PY.b64[m[1]];
+        if (parts) { const texts = await Promise.all(parts.map((p) => orig(base + p).then((r) => { if (!r.ok) throw new Error("Missing " + p); return r.text(); }))); return new Response(new Blob([b64ToBytes(texts.join(""))]), { status: 200, headers: { "Content-Type": "application/octet-stream" } }); }
+        if (init && init.integrity && /\/pyodide\//.test(url)) { const { integrity, ...rest } = init; return orig(input, rest); }
+        return orig(input, init);
+      };
+      window.__hmFetchPatched = true;
+    }
+    if (!window.loadPyodide) await new Promise((res, rej) => { const s = document.createElement("script"); s.src = base + "pyodide.js"; s.onload = res; s.onerror = () => rej(new Error("Python isn't available in this view (its files didn't load).")); document.head.appendChild(s); });
+    const py = await window.loadPyodide({ indexURL: base });
+    py.runPython(PY_PRELUDE); PY.status = "ready"; pyNotify(); return py;
+  })().catch((e) => { PY.status = "error"; PY.error = (e && e.message) || String(e); PY.loading = null; pyNotify(); throw e; });
+  return PY.loading;
+}
+const pyNorm = (v) => { if (v === undefined || v === null) return null; if (typeof v === "bigint") return Number(v); if (typeof v === "number" || typeof v === "string" || typeof v === "boolean") return v; return String(v); };
+async function pyRun(key, code, inputs) {
+  try {
+    const py = await pyLoad();
+    if (/\b(pd|np|pandas|numpy)\b|xl\(/.test(code) && !PY.pkgs) { PY.status = "packages"; pyNotify(); PY.pkgs = py.loadPackage(["numpy", "pandas"]); }
+    if (PY.pkgs) await PY.pkgs;
+    PY.status = "ready";
+    py.globals.set("__xl_inputs", py.toPy(inputs));
+    const res = await py.runPythonAsync(code.split(PY_LB).join("\n"));
+    const conv = py.globals.get("__to_grid"); const grid = conv(res); conv.destroy && conv.destroy(); if (res && res.destroy) res.destroy();
+    let val = grid && grid.toJs ? grid.toJs({ create_proxies: false }) : grid; if (grid && grid.destroy) grid.destroy();
+    if (Array.isArray(val)) { val = val.map((row) => (Array.isArray(row) ? row.map(pyNorm) : [pyNorm(row)])); const w = Math.max(...val.map((r) => r.length)); val = val.map((r) => { while (r.length < w) r.push(null); return r; }); if (!val.length) val = null; } else val = pyNorm(val);
+    PY.state.set(key, { state: "done", value: val });
+  } catch (e) { const msg = String((e && e.message) || e).trim().split("\n").filter(Boolean).pop() || "Python error"; PY.state.set(key, { state: "error", msg }); }
+  if (PY.state.size > 400) { const first = PY.state.keys().next().value; PY.state.delete(first); }
+  pyNotify();
+}
+PYBRIDGE.get = (key) => PY.state.get(key) || null;
+PYBRIDGE.request = (key, code, inputs) => { if (PY.state.has(key)) return; PY.state.set(key, { state: "running" }); pyRun(key, code, inputs); };
+const PY_EXAMPLES = [
+  ["Net revenue by city (pandas)", 'df = xl("Hotels[#All]", headers=True)⏎df.groupby("City")["Net Revenue (₹)"].sum().sort_values(ascending=False).reset_index()'],
+  ["Correlation: occupancy vs ARR", 'df = xl("Hotels[#All]", headers=True)⏎round(df["Occupancy %"].astype(float).corr(df["ARR (₹)"].astype(float)), 3)'],
+  ["Describe a column", 'df = xl("Hotels[#All]", headers=True)⏎df["Net Revenue (₹)"].astype(float).describe().round(0).reset_index()'],
+  ["Plain Python", "sum(x * x for x in range(1, 11))"],
+];
+function PythonModal({ initial, onInsert, onClose, status }) {
+  const [code, setCode] = useState((initial || PY_EXAMPLES[0][1]).split(PY_LB).join("\n"));
+  return (
+    <Modal title="Python in a cell" icon={Braces} width="max-w-2xl" onClose={onClose} footer={<><Btn onClick={onClose}>Cancel</Btn><Btn primary disabled={!code.trim()} onClick={() => { onInsert('=PY("' + code.replace(/"/g, '""').split("\n").join(PY_LB) + '")'); onClose(); }}><ArrowDownToLine size={14} /> {initial ? "Update cell" : "Insert =PY() at selected cell"}</Btn></>}>
+      <p className="mb-2 text-[12.5px] text-slate-500">Runs real Python with pandas and numpy in your browser. Read sheet data with <code className="rounded bg-slate-100 px-1 dark:bg-slate-800">xl("A1:D20", headers=True)</code> or <code className="rounded bg-slate-100 px-1 dark:bg-slate-800">xl("Hotels[#All]", headers=True)</code>. The last line's value goes into the cell; a DataFrame spills as a table. The first run downloads Python (about 50 MB), later runs are quick. Status: <b>{status}</b>.</p>
+      <textarea id="py-code" value={code} onChange={(e) => setCode(e.target.value)} rows={9} spellCheck={false} className="w-full rounded-md border border-slate-300 bg-slate-950 p-3 font-mono text-[12.5px] leading-relaxed text-emerald-200 outline-none focus:border-amber-500 dark:border-slate-600" />
+      <div className="mt-2 flex flex-wrap gap-1.5">{PY_EXAMPLES.map(([l, c]) => <button key={l} type="button" onClick={() => setCode(c.split(PY_LB).join("\n"))} className="rounded-full border border-slate-200 px-2 py-0.5 text-[11.5px] hover:border-amber-400 dark:border-slate-700">{l}</button>)}</div>
+    </Modal>
+  );
+}
+
+/* ---------- protected ranges ---------- */
+function ProtectModal({ sheet, range, isAdmin, live, onAdd, onRemove, onClose }) {
+  const [rng, setRng] = useState(range); const [note, setNote] = useState("Assumptions — owner only");
+  const g = parseRangeA1(rng);
+  return (
+    <Modal title="Lock cells (protected ranges)" icon={Lock} onClose={onClose} footer={<><Btn onClick={onClose}>Close</Btn><Btn primary disabled={!g || !isAdmin} onClick={() => { onAdd({ id: uid(), range: rangeA1(g), note }); onClose(); }}><Lock size={14} /> Lock range</Btn></>}>
+      <p className="mb-3 text-[12.5px] text-slate-500">{live ? "Locked cells can only be changed by the artifact's Owner and Editors. The team workspace enforces this on the server, so Contributors can't change them even outside this page." : "Locked cells are marked and protected from accidental edits. In the team workspace only the Owner and Editors can change them."}</p>
+      {!isAdmin ? <div className="mb-3 rounded-md bg-amber-50 p-2 text-[12.5px] text-amber-900 dark:bg-amber-900/30 dark:text-amber-200">Only the Owner or an Editor can lock or unlock ranges.</div> : null}
+      <div className="grid grid-cols-2 gap-3"><Field label="Range"><input id="pr-range" className={inputCls} value={rng} onChange={(e) => setRng(e.target.value)} /></Field><Field label="Label"><input id="pr-note" className={inputCls} value={note} onChange={(e) => setNote(e.target.value)} /></Field></div>
+      <div className="mt-4"><div className="mb-1 text-[11px] font-semibold uppercase tracking-wider text-slate-500">Locked on this sheet</div>
+        {!(sheet.protect || []).length ? <div className="text-[12.5px] text-slate-500">None.</div> : sheet.protect.map((p) => <div key={p.id} className="flex items-center gap-2 border-b border-slate-100 py-1.5 text-[12.5px] dark:border-slate-800"><Lock size={13} className="text-slate-400" /><span className="font-mono">{p.range}</span><span className="text-slate-500">{p.note}</span>{isAdmin ? <button type="button" onClick={() => onRemove(p.id)} className="ml-auto text-[12px] font-semibold text-amber-700 hover:underline dark:text-amber-400">Unlock</button> : null}</div>)}</div>
+    </Modal>
+  );
+}
+
+/* ---------- comments with @mentions ---------- */
+const MENTION_RE = /@\[([A-Za-z0-9_:\-.]+)\]/g;
+function renderMentions(text, whoName) { const parts = []; let last = 0; let m; let k = 0; const re = new RegExp(MENTION_RE.source, "g"); while ((m = re.exec(text))) { if (m.index > last) parts.push(text.slice(last, m.index)); parts.push(<span key={k++} className="rounded bg-violet-100 px-1 font-semibold text-violet-800 dark:bg-violet-900/40 dark:text-violet-200">@{whoName(m[1])}</span>); last = m.index + m[0].length; } if (last < text.length) parts.push(text.slice(last)); return parts; }
+function MentionInput({ value, onChange, onSubmit, searchPeople, placeholder, id }) {
+  const [hits, setHits] = useState([]); const [q, setQ] = useState(null); const ref = useRef(null);
+  const onInput = (v) => { onChange(v); const m = /@([^\s@\[\]]{0,30})$/.exec(v.slice(0, ref.current ? ref.current.selectionStart : v.length)); if (m) { setQ(m[1]); searchPeople(m[1]).then((h) => setHits(h.slice(0, 6))).catch(() => setHits([])); } else { setQ(null); setHits([]); } };
+  const pick = (h) => { const caret = ref.current ? ref.current.selectionStart : value.length; const before = value.slice(0, caret).replace(/@([^\s@\[\]]{0,30})$/, "@[" + h.id + "] "); onChange(before + value.slice(caret)); setQ(null); setHits([]); setTimeout(() => ref.current && ref.current.focus(), 0); };
+  return (
+    <div className="relative">
+      <textarea ref={ref} id={id} rows={2} value={value} placeholder={placeholder} onChange={(e) => onInput(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey && !hits.length) { e.preventDefault(); onSubmit(); } if (e.key === "Enter" && hits.length) { e.preventDefault(); pick(hits[0]); } }} className={inputCls + " h-auto py-1.5"} />
+      {q !== null && hits.length ? <div className="absolute bottom-full left-0 z-10 mb-1 w-56 rounded-md border border-slate-200 bg-white py-1 shadow-lg dark:border-slate-700 dark:bg-slate-900">{hits.map((h) => <button key={h.id} type="button" onMouseDown={(e) => { e.preventDefault(); pick(h); }} className="flex w-full items-center gap-2 px-2 py-1 text-left text-[12.5px] hover:bg-amber-50 dark:hover:bg-slate-800"><span className="inline-flex h-5 w-5 items-center justify-center rounded-full text-[9px] font-bold text-white" style={{ background: h.color || "#7c3aed" }}>{(h.name || "?").slice(0, 1)}</span>{h.name || "Someone"}</button>)}</div> : null}
+    </div>
+  );
+}
+function CommentsPanel({ wb, sid, activeAddr, meId, whoName, onAdd, onReply, onResolve, onDelete, onJump, searchPeople, mentionSeen, live }) {
+  const [filter, setFilter] = useState("open"); const [draft, setDraft] = useState(""); const [replies, setReplies] = useState({});
+  const all = []; for (const sh of wb.sheets) for (const [tid, t] of Object.entries(sh.comments || {})) { if (!t || !t.msgs) continue; const msgs = Object.entries(t.msgs).map(([mid, m]) => ({ mid, ...m })).sort((a, b) => a.ts - b.ts); all.push({ sid: sh.id, sheet: sh.name, tid, ...t, msgs }); }
+  all.sort((a, b) => (b.msgs.length ? b.msgs[b.msgs.length - 1].ts : b.ts) - (a.msgs.length ? a.msgs[a.msgs.length - 1].ts : a.ts));
+  const mentionsMe = (t) => meId && t.msgs.some((m) => m.t && m.t.includes("@[" + meId + "]"));
+  const shown = all.filter((t) => (filter === "open" ? !t.resolved : filter === "resolved" ? t.resolved : filter === "mine" ? mentionsMe(t) : true));
+  const here = all.filter((t) => t.sid === sid && t.addr === activeAddr && !t.resolved);
+  return (
+    <div>
+      <PanelHead title="Comments" sub={live ? "Threads on cells. Type @ to mention a teammate; they'll see it next time they open the page." : "Threads on cells. Mentions work once the workbook is shared with your team."} />
+      <div className="space-y-3 p-3">
+        <div className="rounded-lg border border-amber-300 bg-amber-50/50 p-2.5 dark:border-amber-700 dark:bg-amber-900/10">
+          <div className="mb-1 text-[12px] font-semibold">{here.length ? "Reply on " + activeAddr : "New comment on " + activeAddr}</div>
+          <MentionInput id="cm-new" value={draft} onChange={setDraft} onSubmit={() => { if (draft.trim()) { onAdd(activeAddr, draft.trim()); setDraft(""); } }} searchPeople={searchPeople} placeholder="Ask a question or @mention someone…" />
+          <div className="mt-1.5 flex justify-end"><Btn primary disabled={!draft.trim()} onClick={() => { onAdd(activeAddr, draft.trim()); setDraft(""); }}><Send size={13} /> Comment</Btn></div>
+        </div>
+        <div className="flex gap-1">{[["open", "Open"], ["mine", "Mentions me"], ["resolved", "Resolved"], ["all", "All"]].map(([k, l]) => <button key={k} type="button" onClick={() => setFilter(k)} className={"rounded-full px-2.5 py-0.5 text-[11.5px] font-semibold " + (filter === k ? "bg-slate-900 text-white dark:bg-amber-500 dark:text-slate-950" : "bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300")}>{l}{k === "mine" ? " (" + all.filter(mentionsMe).length + ")" : ""}</button>)}</div>
+        {!shown.length ? <p className="text-[12.5px] text-slate-500">No comments here.</p> : null}
+        {shown.map((t) => (
+          <div key={t.sid + t.tid} className={"rounded-lg border p-2.5 " + (t.resolved ? "border-slate-200 opacity-70 dark:border-slate-700" : "border-slate-200 dark:border-slate-700")}>
+            <div className="mb-1.5 flex items-center gap-2"><button type="button" onClick={() => onJump(t.sid, t.addr)} className="font-mono text-[12px] font-semibold text-sky-700 hover:underline dark:text-sky-400">{t.sid === sid ? "" : t.sheet + "!"}{t.addr}</button>{t.resolved ? <span className="rounded-full bg-emerald-100 px-1.5 text-[10.5px] font-semibold text-emerald-800 dark:bg-emerald-900/40 dark:text-emerald-300">Resolved</span> : null}
+              <button type="button" onClick={() => onResolve(t.sid, t.tid, !t.resolved)} className="ml-auto text-[11.5px] font-semibold text-amber-700 hover:underline dark:text-amber-400">{t.resolved ? "Reopen" : "Resolve"}</button>
+              {t.by === meId || !t.by ? <button type="button" onClick={() => onDelete(t.sid, t.tid)} className="text-slate-400 hover:text-rose-600" aria-label="Delete thread"><Trash2 size={12} /></button> : null}</div>
+            <div className="space-y-1.5">{t.msgs.map((m) => <div key={m.mid} className={"text-[12.5px] " + (meId && m.t.includes("@[" + meId + "]") && m.ts > mentionSeen ? "rounded bg-violet-50 px-1 dark:bg-violet-900/20" : "")}><span className="font-semibold">{whoName(m.by)}</span> <span className="text-[10.5px] text-slate-400">{new Date(m.ts).toLocaleString("en-IN", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" })}</span><div className="whitespace-pre-wrap text-slate-700 dark:text-slate-200">{renderMentions(m.t, whoName)}</div></div>)}</div>
+            {!t.resolved ? <div className="mt-2"><MentionInput id={"cm-r-" + t.tid} value={replies[t.tid] || ""} onChange={(v) => setReplies((o) => ({ ...o, [t.tid]: v }))} onSubmit={() => { const v = (replies[t.tid] || "").trim(); if (v) { onReply(t.sid, t.tid, v); setReplies((o) => ({ ...o, [t.tid]: "" })); } }} searchPeople={searchPeople} placeholder="Reply…" /></div> : null}
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+/* ---------- data validation: list, list from cells/formula (dependent dropdowns), custom rules ---------- */
+const validationList = (v) => (Array.isArray(v) ? v : v && Array.isArray(v.list) ? v.list : null);
+function ValidationModal2({ range, current, onSave, onClear, onClose }) {
+  const cur = Array.isArray(current) ? { list: current } : current || {};
+  const [tab, setTab] = useState(cur.rule ? "rule" : cur.src ? "src" : "list");
+  const [opts, setOpts] = useState(cur.list ? cur.list.join(", ") : "Active, Review, Paused");
+  const [src, setSrc] = useState(cur.src || "=FILTER(Hotels[Property], Hotels[City]=C2)");
+  const [rule, setRule] = useState(cur.rule || "=AND(ISNUMBER(" + (range.split(":")[0] || "A1") + ")," + (range.split(":")[0] || "A1") + ">=3000)"); const [msg, setMsg] = useState(cur.msg || "ADR must be at least ₹3,000."); const [strict, setStrict] = useState(cur.strict !== false);
+  const list = opts.split(",").map((s2) => s2.trim()).filter(Boolean);
+  const save = () => { if (tab === "list") onSave({ list }); else if (tab === "src") onSave({ src: src.trim().startsWith("=") ? src.trim() : "=" + src.trim() }); else onSave({ rule: rule.trim().startsWith("=") ? rule.trim() : "=" + rule.trim(), msg, strict }); onClose(); };
+  return (
+    <Modal title={"Data validation · " + range} icon={ListFilter} width="max-w-xl" onClose={onClose} footer={<><Btn onClick={() => { onClear(); onClose(); }}>Remove validation</Btn><Btn primary onClick={save}>Apply</Btn></>}>
+      <div className="mb-3 flex gap-1">{[["list", "Dropdown list"], ["src", "List from cells / formula"], ["rule", "Custom rule"]].map(([k, l]) => <button key={k} type="button" onClick={() => setTab(k)} className={"rounded-md px-2.5 py-1 text-[12px] font-semibold " + (tab === k ? "bg-slate-900 text-white dark:bg-amber-500 dark:text-slate-950" : "bg-slate-100 dark:bg-slate-800")}>{l}</button>)}</div>
+      {tab === "list" ? <><Field label="Options, comma separated"><input id="dv-options" className={inputCls} value={opts} onChange={(e) => setOpts(e.target.value)} autoFocus /></Field><div className="mt-2 flex flex-wrap gap-1.5">{list.map((o) => <span key={o} className={"rounded-full px-2 py-0.5 text-[11.5px] font-semibold " + statusTone(o)}>{o}</span>)}</div></> : null}
+      {tab === "src" ? <Field label="Options come from" hint={"A range (=$A$2:$A$20) or any formula that returns a list. Write it for the first cell of " + range + "; relative references move with each row, so =FILTER(Hotels[Property], Hotels[City]=C2) gives each row only the hotels in its own city (a dependent dropdown)."}><input id="dv-src" className={inputCls + " font-mono"} value={src} onChange={(e) => setSrc(e.target.value)} /></Field> : null}
+      {tab === "rule" ? <><Field label="Allow entry when this formula is TRUE" hint={"Written for the first cell of " + range + ". Refer to that cell for the value being typed."}><input id="dv-rule" className={inputCls + " font-mono"} value={rule} onChange={(e) => setRule(e.target.value)} /></Field><div className="mt-2"><Field label="Message when it fails"><input id="dv-msg" className={inputCls} value={msg} onChange={(e) => setMsg(e.target.value)} /></Field></div><label className="mt-2 inline-flex items-center gap-1.5 text-[12.5px]"><input type="checkbox" checked={strict} onChange={(e) => setStrict(e.target.checked)} /> Reject invalid entries (otherwise just warn)</label></> : null}
+    </Modal>
+  );
+}
+
+/* ---------- macro recorder ---------- */
+function MacrosModal({ macros, recording, onStart, onStop, onRun, onDelete, onClose }) {
+  const [name, setName] = useState("Clean OTA export");
+  return (
+    <Modal title="Macros" icon={Workflow} width="max-w-xl" onClose={onClose}>
+      <p className="mb-3 text-[12.5px] text-slate-500">Record a sequence of actions (formatting, sorting, cleaning, palette commands and typed values) and replay it with one click. Macros are saved in the workbook and shared with your team.</p>
+      {recording ? <div className="mb-3 flex items-center gap-2 rounded-md bg-rose-50 p-2.5 text-[12.5px] text-rose-800 dark:bg-rose-900/30 dark:text-rose-200"><span className="h-2.5 w-2.5 animate-pulse rounded-full bg-rose-600" /> Recording "{recording.name}": {recording.steps.length} steps so far.<Btn danger className="ml-auto" onClick={onStop}>Stop and save</Btn></div>
+        : <div className="mb-3 flex gap-2"><input id="mc-name" className={inputCls} value={name} onChange={(e) => setName(e.target.value)} /><Btn primary disabled={!name.trim()} onClick={() => { onStart(name.trim()); onClose(); }}><CircleDot size={13} /> Record</Btn></div>}
+      {!macros.length ? <p className="text-[12.5px] text-slate-500">No macros yet.</p> : macros.map((m) => (
+        <div key={m.id} className="mb-2 rounded-lg border border-slate-200 p-2.5 dark:border-slate-700">
+          <div className="flex items-center gap-2"><span className="text-[13px] font-semibold">{m.name}</span><span className="text-[11.5px] text-slate-400">{m.steps.length} steps</span><span className="ml-auto flex gap-1"><Btn onClick={() => { onRun(m); onClose(); }}><Zap size={13} /> Run</Btn><button type="button" onClick={() => onDelete(m.id)} className="rounded p-1.5 text-slate-400 hover:text-rose-600" aria-label={"Delete " + m.name}><Trash2 size={13} /></button></span></div>
+          <ol className="mt-1.5 list-decimal pl-5 text-[11.5px] text-slate-500">{m.steps.slice(0, 12).map((st, i) => <li key={i}>{st.t === "set" ? `Type "${String(st.v).slice(0, 30)}" in ${st.addr}` : st.t === "action" ? (st.id.startsWith("style:") ? `Set ${({ b: "bold", i: "italic", wrap: "wrap", al: "alignment", fmt: "number format" })[st.id.slice(6)] || st.id.slice(6)} ${st.val === null ? "off" : "to " + (st.val === 1 ? "on" : st.val)} on ${st.range}` : `${(ACTION_BY_ID[st.id] || { label: st.id }).label} on ${st.range}`) : st.t === "sheet" ? `Go to sheet ${st.name}` : st.t}</li>)}{m.steps.length > 12 ? <li>…</li> : null}</ol>
+        </div>))}
+    </Modal>
+  );
 }
 /* =====================================================================
  * Section 7: the App — state, history, interactions, layout
@@ -3625,9 +4637,17 @@ function App() {
   const sheet = wb.sheets.find((s) => s.id === activeId) || wb.sheets[0];
   useEffect(() => { if (!wb.sheets.find((s) => s.id === activeId)) setActiveId(wb.sheets[0].id); }, [wb.sheets, activeId]);
   useEffect(() => { setRowPage(null); }, [activeId]);
+  // remember each sheet's scroll position, like Excel
+  const scrollMem = useRef({}); const lastSheet = useRef(activeId);
+  React.useLayoutEffect(() => {
+    const sc = scrollRef.current; const prevId = lastSheet.current;
+    if (prevId !== activeId) { if (sc) { scrollMem.current[prevId] = { t: sc.scrollTop, l: sc.scrollLeft }; const m = scrollMem.current[activeId] || { t: 0, l: 0 }; sc.scrollTop = m.t; sc.scrollLeft = m.l; sc.dispatchEvent(new Event("scroll")); } lastSheet.current = activeId; }
+  }, [activeId]);
 
   /* ----- derived ----- */
-  const engine = useMemo(() => createEngine(wb), [wb.sheets, wb.names]);
+  const [pyTick, setPyTick] = useState(0); const [pyStatus, setPyStatus] = useState("not started");
+  useEffect(() => { const f = () => { setPyTick((t) => t + 1); setPyStatus(PY.status === "loading" ? "starting Python…" : PY.status === "packages" ? "loading pandas…" : PY.status === "error" ? "unavailable — " + (PY.error || "") : PY.status === "ready" ? "ready" : "not started"); }; PY.listeners.add(f); return () => PY.listeners.delete(f); }, []);
+  const engine = useMemo(() => createEngine(wb), [wb.sheets, wb.names, pyTick]); // eslint-disable-line
   const comp = useMemo(() => ({ values: engine.lazyValues(sheet.id) }), [engine, sheet.id]);
   const needGraph = xray || drawer === "whatif";
   const graphRef = useRef({ key: null, g: null });
@@ -3642,7 +4662,11 @@ function App() {
   const activeCell = sheet.cells[activeAddr];
   const activeRaw = activeCell ? activeCell.v ?? "" : "";
   const hidden = useMemo(() => {
-    const f = sheet.filter; if (!f) return null; const ur = usedRange(sheet); if (!ur) return null; const h = new Set();
+    const h = new Set();
+    for (const r of sheet.hiddenRows || []) h.add(r);
+    for (const gr of sheet.groups || []) if (gr.collapsed) for (let r = gr.r1; r <= gr.r2; r++) h.add(r);
+    if (sheet.tables && sheet.tables.length && sheet.slice) for (const r of computeTableHidden(sheet, comp.values)) h.add(r);
+    const f = sheet.filter; const ur = f ? usedRange(sheet) : null; if (!f || !ur) return h.size ? h : null;
     for (let r = 1; r <= ur.r2; r++) {
       let isTotal = false; for (let c = 0; c <= ur.c2; c++) { const v = comp.values.get(A(r, c)); if (typeof v === "string" && /\btotal\b/i.test(v)) isTotal = true; }
       if (isTotal) continue;
@@ -3652,6 +4676,14 @@ function App() {
     }
     return h;
   }, [sheet, comp]);
+  const hiddenCols = useMemo(() => (sheet.hiddenCols && sheet.hiddenCols.length ? new Set(sheet.hiddenCols) : null), [sheet.hiddenCols]);
+  const tableMap = useMemo(() => ((sheet.tables || []).length ? buildTableMap(sheet) : null), [sheet.tables, sheet.slice]); // eslint-disable-line
+  const [zoom, setZoom] = useState(() => LS.get("hmsheets.zoom", 1) || 1);
+  useEffect(() => { LS.set("hmsheets.zoom", zoom); }, [zoom]);
+  const [tfPop, setTfPop] = useState(null);
+  const lockMap = useMemo(() => { const pr = sheet.protect || []; if (!pr.length) return null; const m = new Map(); for (const p0 of pr) { const g2 = parseRangeA1(p0.range); if (!g2 || (g2.r2 - g2.r1 + 1) * (g2.c2 - g2.c1 + 1) > 20000) continue; for (let r = g2.r1; r <= g2.r2; r++) for (let c = g2.c1; c <= g2.c2; c++) m.set(A(r, c), true); } return m; }, [sheet.protect]);
+  const cmtMap = useMemo(() => { const th = sheet.comments || {}; const m = new Map(); for (const t of Object.values(th)) { if (!t || !t.addr || !t.msgs) continue; const msgs = Object.values(t.msgs).sort((a, b) => a.ts - b.ts); const last = msgs[msgs.length - 1]; const prevM = m.get(t.addr); if (prevM && prevM.open) continue; m.set(t.addr, { open: !t.resolved, tip: last ? "Comment — " + String(last.t).replace(MENTION_RE, "@…").slice(0, 140) : "Comment" }); } return m.size ? m : null; }, [sheet.comments]);
+  const valOpts = useCallback((addr) => { const v = sheet.validation && sheet.validation[addr]; if (!v) return null; const list = validationList(v); if (list) return list; if (v.src) { const p0 = parseA1(addr); const res = engine.evalFormulaText(v.src, sheet.id); if (isErr(res)) return []; const seen = new Set(); const out = []; for (const x of flat(res)) { if (x === null || x === "" || isErr(x)) continue; const k = toStr(x); if (!seen.has(k)) { seen.add(k); out.push(k); } } void p0; return out; } return null; }, [sheet.validation, sheet.id, engine]);
   const snap = diffId ? wb.snapshots.find((s) => s.id === diffId) : null;
   const diffMap = useMemo(() => (snap ? diffSheet(snap.sheets.find((s) => s.id === sheet.id), sheet) : null), [snap, sheet]);
   const xrInfo = useMemo(() => {
@@ -3691,12 +4723,15 @@ function App() {
   const suggestions = useMemo(() => {
     if (!edit || !isFormula(edit.text) || acOff) return [];
     const caret = edit.caret ?? edit.text.length; const before = edit.text.slice(0, caret);
+    const sm = /([A-Za-z_][A-Za-z0-9_.]*)\[([^\[\]]*)$/.exec(before);
+    if (sm) { const t = wb.sheets.flatMap((x) => (x.tables || []).map((tb) => ({ tb, sh: x }))).find((o) => o.tb.name.toLowerCase() === sm[1].toLowerCase()); if (!t) return []; const g2 = parseRangeA1(t.tb.range); const heads = []; for (let c = g2.c1; c <= g2.c2; c++) { const h = toStr((t.sh.cells[A(g2.r1, c)] || {}).v ?? ""); if (h) heads.push(h); } return [...heads, "#All", "#Data", "#Headers", ...(t.tb.totals ? ["#Totals"] : [])].filter((h) => h.toLowerCase().startsWith(sm[2].toLowerCase())).slice(0, 10).map((h) => ({ kind: "col", name: h, doc: "Column of " + t.tb.name })); }
     const m = /([A-Za-z_][A-Za-z0-9_.]*)$/.exec(before); if (!m || m[1].length < 1) return [];
     if (/[A-Za-z]{1,3}\d+$/.test(m[1])) return [];
     const p = m[1].toUpperCase();
     const fn = FUNC_NAMES.filter((f) => f.startsWith(p)).map((f) => ({ kind: "fn", name: f, doc: FUNC_DOCS[f] }));
-    const nm = Object.keys(wb.names).filter((n) => n.toUpperCase().startsWith(p)).map((n) => ({ kind: "name", name: n, doc: "Named Variable" }));
-    const list = [...nm, ...fn].slice(0, 8);
+    const nm = Object.keys(wb.names).filter((n) => n.toUpperCase().startsWith(p)).map((n) => ({ kind: wb.names[n].formula && /LAMBDA/i.test(wb.names[n].formula) ? "fn" : "name", name: n, doc: wb.names[n].desc || (wb.names[n].formula ? "Your function: " + wb.names[n].formula : "Named Variable") }));
+    const tbls = wb.sheets.flatMap((x) => (x.tables || []).map((tb) => tb.name)).filter((n) => n.toUpperCase().startsWith(p)).map((n) => ({ kind: "table", name: n, doc: "Table" }));
+    const list = [...nm, ...tbls, ...fn].slice(0, 8);
     if (list.length === 1 && list[0].name.toUpperCase() === p && list[0].kind === "name") return [];
     return list;
   }, [edit, acOff, wb.names]);
@@ -3729,13 +4764,17 @@ function App() {
   /* ----- history & commits ----- */
   // History holds deltas: undo restores only what that change touched, so teammates' edits survive.
   const collabRef = useRef(null); const roWarned = useRef(0);
-  const [team, setTeam] = useState({ mode: "connecting", me: null, canWrite: true, pending: 0, peers: [], names: {} });
+  const [team, setTeam] = useState({ mode: "connecting", me: null, canWrite: true, isAdmin: true, pending: 0, peers: [], names: {} });
   const teamRef = useRef(team); teamRef.current = team;
   const syncOut = (prev, next, d) => { const c = collabRef.current; if (c && (teamRef.current.mode === "live") && !d.empty) c.push(prev, next, d); };
   const commit = useCallback((fn, opts) => {
     if (teamRef.current.mode === "live" && !teamRef.current.canWrite) { if (Date.now() - roWarned.current > 4000) { roWarned.current = Date.now(); toast("View only. Ask the owner for Contributor access to edit.", "warn"); } return false; }
     const prev = wbRef.current; const next = fn(prev); if (!next || next === prev) return false;
     const d = diffWb(prev, next);
+    if (teamRef.current.mode === "live" && !teamRef.current.isAdmin) {
+      const nm = new Map(next.sheets.map((x) => [x.id, x])); const pm = new Map(prev.sheets.map((x) => [x.id, x]));
+      for (const [sid2, e] of d.sheets) { const y = nm.get(sid2) || pm.get(sid2); const ranges = [...((pm.get(sid2) || {}).protect || []), ...((y && y.protect) || [])]; if (e.protect || [...e.addrs].some((a) => inRanges(ranges, a))) { if (Date.now() - roWarned.current > 3000) { roWarned.current = Date.now(); toast("Those cells are locked. Only the Owner or an Editor can change them.", "warn"); } return false; } }
+    }
     if (!(opts && opts.noHistory) && !d.empty && !d.onlyLocal) { const h = hist.current; h.past.push({ before: prev, after: next, d }); const big = next.sheets.reduce((a, x) => a + Object.keys(x.cells).length, 0) > 60000; const cap = big ? 15 : 50; while (h.past.length > cap) h.past.shift(); h.future = []; }
     wbRef.current = next; setWb(next); syncOut(prev, next, d); return true;
   }, []); // eslint-disable-line
@@ -3757,20 +4796,41 @@ function App() {
   };
   const displayRaw = (sh, a, raw) => { const s = (sh.cells[a] || {}).s || {}; if (s.fmt === "date" && /^\d+$/.test(String(raw))) return fmtDate(+raw); return raw; };
   const flushAutoMsgs = () => { if (autoMsgs.current.length) { const m = autoMsgs.current.splice(0); setTimeout(() => m.forEach((x) => toast("⚡ " + x)), 0); } };
-  const commitCells = (w, id, patch, opts) => { const sh = w.sheets.find((x) => x.id === id); const { patch: full, notes } = opts && opts.noAuto ? { patch, notes: null } : applyAuto(sh, patch); let next = mapSheet(w, id, (x) => { let y = patchCells(x, full); if (notes) y = { ...y, notes: { ...(y.notes || {}), ...notes } }; return y; }); return withLog(next, opts && opts.noLog ? [] : changeLog(sh, full)); };
+  const extendTables = (sh, full) => {
+    if (!(sh.tables || []).length) return { full, tables: null };
+    let tables = sh.tables; const extra = {};
+    tables = tables.map((t) => {
+      const g = parseRangeA1(t.range); if (!g || t.totals) return t;
+      let r2 = g.r2; let grew = false;
+      for (;;) { const next = r2 + 1; const hit = Object.entries(full).some(([a, v]) => { const p = parseA1(a); return p && p.r === next && p.c >= g.c1 && p.c <= g.c2 && v && v.v !== "" && v.v !== undefined; }); if (!hit) break; r2 = next; grew = true; }
+      if (!grew) return t;
+      for (let c = g.c1; c <= g.c2; c++) { const above = sh.cells[A(g.r2, c)]; const prev = sh.cells[A(g.r2 - 1, c)]; if (!above || !isFormula(above.v) || (prev && isFormula(prev.v) && formulaSignature(prev.v, g.r2 - 1, c) !== formulaSignature(above.v, g.r2, c))) continue; for (let r = g.r2 + 1; r <= r2; r++) { const a = A(r, c); if (full[a] && full[a].v !== "" && full[a].v !== undefined) continue; extra[a] = { v: shiftFormula(above.v, r - g.r2, 0), s: above.s ? { ...above.s } : undefined }; } }
+      for (let r = g.r2 + 1; r <= r2; r++) for (let c = g.c1; c <= g.c2; c++) { const a = A(r, c); const above = sh.cells[A(g.r2, c)]; if (!extra[a] && full[a] && above && above.s && (!full[a].s || !Object.keys(full[a].s).length)) extra[a] = { ...full[a], s: { ...above.s } }; }
+      return { ...t, range: rangeA1({ ...g, r2 }) };
+    });
+    for (const k of Object.keys(extra)) if (extra[k].s === undefined) delete extra[k].s;
+    return { full: { ...full, ...extra }, tables };
+  };
+  const commitCells = (w, id, patch, opts) => {
+    const sh = w.sheets.find((x) => x.id === id); let { patch: full, notes } = opts && opts.noAuto ? { patch, notes: null } : applyAuto(sh, patch);
+    const ext = extendTables(sh, full); full = ext.full;
+    const next = mapSheet(w, id, (x) => { let y = patchCells(x, full); if (notes) y = { ...y, notes: { ...(y.notes || {}), ...notes } }; if (ext.tables && JSON.stringify(ext.tables) !== JSON.stringify(x.tables)) y = { ...y, tables: ext.tables }; return y; });
+    return withLog(next, opts && opts.noLog ? [] : changeLog(sh, full));
+  };
   const setCells = (patch, opts, sid) => { commit((w) => commitCells(w, sid || sheet.id, patch, opts), opts); flushAutoMsgs(); };
 
   /* ----- selection helpers ----- */
   const focusGrid = () => { if (gridRef.current) gridRef.current.focus({ preventScroll: true }); };
   const select = (r, c, extend) => { pendingScroll.current = true; setSel((s) => (extend ? { ...s, fr: r, fc: c } : { ar: r, ac: c, fr: r, fc: c })); };
+  const frRows = sheet.freezeRows !== undefined ? sheet.freezeRows : sheet.freezeRow ? 1 : 0;
+  const frCols = sheet.freezeCols !== undefined ? sheet.freezeCols : sheet.freezeCol ? 1 : 0;
   const ensureVisible = (r, c) => {
-    const sc = scrollRef.current; if (!sc) return;
-    let top = COLHDR; for (let k = 0; k < r; k++) if (!(hidden && hidden.has(k))) top += sheet.rowH[k] || DEFAULT_H;
-    let left = ROWHDR; for (let k = 0; k < c; k++) left += sheet.colW[k] || DEFAULT_W;
+    const sc = scrollRef.current; if (!sc) return; const z = zoom || 1;
+    let top = COLHDR, fTop = COLHDR; for (let k = 0; k < r; k++) if (!(hidden && hidden.has(k))) { const hh = sheet.rowH[k] || DEFAULT_H; top += hh; if (k < frRows) fTop += hh; }
+    let left = ROWHDR, fLeft = ROWHDR; for (let k = 0; k < c; k++) if (!(hiddenCols && hiddenCols.has(k))) { const ww = sheet.colW[k] || DEFAULT_W; left += ww; if (k < frCols) fLeft += ww; }
     const h = sheet.rowH[r] || DEFAULT_H, w = sheet.colW[c] || DEFAULT_W;
-    const stickyTop = COLHDR + (sheet.freezeRow && r > 0 ? sheet.rowH[0] || DEFAULT_H : 0); const stickyLeft = ROWHDR + (sheet.freezeCol && c > 0 ? sheet.colW[0] || DEFAULT_W : 0);
-    if (!(sheet.freezeRow && r === 0)) { if (top - sc.scrollTop < stickyTop) sc.scrollTop = top - stickyTop; else if (top + h > sc.scrollTop + sc.clientHeight) sc.scrollTop = top + h - sc.clientHeight + 2; }
-    if (!(sheet.freezeCol && c === 0)) { if (left - sc.scrollLeft < stickyLeft) sc.scrollLeft = left - stickyLeft; else if (left + w > sc.scrollLeft + sc.clientWidth) sc.scrollLeft = left + w - sc.clientWidth + 2; }
+    if (r >= frRows) { if (top * z - sc.scrollTop < fTop * z) sc.scrollTop = (top - fTop) * z; else if ((top + h) * z > sc.scrollTop + sc.clientHeight) sc.scrollTop = (top + h) * z - sc.clientHeight + 2; }
+    if (c >= frCols) { if (left * z - sc.scrollLeft < fLeft * z) sc.scrollLeft = (left - fLeft) * z; else if ((left + w) * z > sc.scrollLeft + sc.clientWidth) sc.scrollLeft = (left + w) * z - sc.clientWidth + 2; }
   };
   useEffect(() => { if (pendingScroll.current) { pendingScroll.current = false; ensureVisible(sel.fr, sel.fc); } });
   const jump = (sid, addr) => { const p = parseA1(addr); if (!p) return; setEdit(null); setActiveId(sid); pendingScroll.current = true; setSel({ ar: p.r, ac: p.c, fr: p.r, fc: p.c }); setTimeout(focusGrid, 0); };
@@ -3780,8 +4840,11 @@ function App() {
   const startEdit = (r, c, text, src, mode) => { pendingEdit.current = src === "cell"; setAcOff(false); setAcIdx(0); setEdit({ r, c, text, src, mode: mode || "edit", orig: (sheet.cells[A(r, c)] || {}).v ?? "", caret: text.length, sid: sheet.id }); };
   const writeRaw = (sid, r, c, text, opts) => {
     const sh = wbRef.current.sheets.find((s) => s.id === sid); const cur = sh.cells[A(r, c)]; const n = normalizeTyped(text, cur && cur.s); if (DATE_FN_RE.test(text) && !(n.s && n.s.fmt)) n.s = { ...(n.s || {}), fmt: "date" };
-    const list = sh.validation && sh.validation[A(r, c)];
+    const vd = sh.validation && sh.validation[A(r, c)];
+    const list = vd ? (validationList(vd) || (vd.src && sid === sheet.id ? valOpts(A(r, c)) : null)) : null;
     if (list && text !== "" && !isFormula(text) && !list.some((o) => o.toLowerCase() === String(text).trim().toLowerCase())) toast(`"${text}" is not in the dropdown list for ${A(r, c)}.`, "warn");
+    if (vd && vd.rule && text !== "") { const ok2 = createEngine(wbRef.current, new Map([[keyOf(sid, r, c), n.v]])).evalFormulaText(vd.rule, sid); if (ok2 !== true) { if (vd.strict !== false) { toast(vd.msg || "That value isn't allowed here.", "warn"); return; } toast((vd.msg || "That value breaks this cell's rule.") + " (kept anyway)", "warn"); } }
+    if (recRef.current && !(opts && opts.noRecord)) recRef.current.steps.push({ t: "set", sheet: sh.name, addr: A(r, c), v: text });
     commit((w) => commitCells(w, sid, { [A(r, c)]: { v: n.v, s: n.s } }, opts), opts); flushAutoMsgs();
   };
   const commitEdit = (dr, dc) => {
@@ -3796,8 +4859,10 @@ function App() {
   const insertable = (text, caret) => { if (!isFormula(text)) return false; const before = text.slice(0, caret ?? text.length).trimEnd(); return /[=(,+\-*/^&<>:;]$/.test(before); };
   const applySuggestion = (sg) => {
     const e = edit; if (!e) return; const caret = e.caret ?? e.text.length; const before = e.text.slice(0, caret); const after = e.text.slice(caret);
-    const m = /([A-Za-z_][A-Za-z0-9_.]*)$/.exec(before); const head = before.slice(0, before.length - (m ? m[1].length : 0));
-    const ins = sg.kind === "fn" ? sg.name + "(" : sg.name; const text = head + ins + after;
+    let head, ins;
+    if (sg.kind === "col") { const sm = /\[([^\[\]]*)$/.exec(before); head = before.slice(0, before.length - (sm ? sm[1].length : 0)); ins = sg.name + "]"; }
+    else { const m = /([A-Za-z_][A-Za-z0-9_.]*)$/.exec(before); head = before.slice(0, before.length - (m ? m[1].length : 0)); ins = sg.kind === "fn" ? sg.name + "(" : sg.kind === "table" ? sg.name + "[" : sg.name; }
+    const text = head + ins + after;
     setEdit({ ...e, text, caret: head.length + ins.length }); setAcIdx(0);
     setTimeout(() => { const el = e.src === "bar" ? barRef.current : cellEdRef.current; if (el) { el.focus(); try { el.setSelectionRange(head.length + ins.length, head.length + ins.length); } catch (er) { /* ignore */ } } }, 0);
   };
@@ -4007,6 +5072,7 @@ function App() {
       if (!db) { setTeam((t) => ({ ...t, mode: "local" })); return; }
       const me = user ? await user.me() : { id: null, name: "", color: "#c39a3e" };
       let canWrite = user ? await user.can("data.write") : null; if (canWrite === null) canWrite = true;
+      const isAdmin = user ? await user.canEdit() : true; setTeam((t) => ({ ...t, isAdmin })); teamRef.current = { ...teamRef.current, isAdmin };
       if (!alive) return;
       const col = new Collab(db, me, {
         onRemote: () => {
@@ -4095,8 +5161,171 @@ function App() {
     setCells(patch); if (target < 0) updSheet((s) => ({ ...s, colW: { ...s.colW, [c]: 260 } }), { noHistory: true }); logEvent(`AI autofill wrote ${rows.length} rows in column ${colName(c)}`); toast(`AI filled ${rows.length} rows in column ${colName(c)}.`);
   };
 
+  /* ----- formatting & tables ----- */
+  const doMerge = () => {
+    const ex = (sheet.merges || []).find((m) => { const g2 = parseRangeA1(m); return g2 && g2.r1 <= rng.r1 && g2.r2 >= rng.r2 && g2.c1 <= rng.c1 && g2.c2 >= rng.c2; });
+    if (ex) { updSheet((s) => ({ ...s, merges: s.merges.filter((m) => m !== ex) })); return toast("Cells unmerged."); }
+    if (rng.r1 === rng.r2 && rng.c1 === rng.c2) return toast("Select two or more cells to merge.", "warn");
+    let lost = 0; forSel((r, c, a) => { if ((r !== rng.r1 || c !== rng.c1) && sheet.cells[a] && sheet.cells[a].v !== "" && sheet.cells[a].v !== undefined) lost++; });
+    const keep = (sheet.merges || []).filter((m) => { const g2 = parseRangeA1(m); return g2 && (g2.r2 < rng.r1 || g2.r1 > rng.r2 || g2.c2 < rng.c1 || g2.c1 > rng.c2); });
+    const anchor = sheet.cells[A(rng.r1, rng.c1)] || {}; const patch = { [A(rng.r1, rng.c1)]: { v: anchor.v ?? "", s: { ...(anchor.s || {}), al: "c" } } };
+    forSel((r, c, a) => { if ((r !== rng.r1 || c !== rng.c1) && sheet.cells[a]) patch[a] = null; });
+    commit((w) => mapSheet(commitCells(w, sheet.id, patch, null), sheet.id, (s) => ({ ...s, merges: [...keep, rangeA1(rng)] })));
+    toast(lost ? `Merged ${rangeA1(rng)}. Only the top-left value was kept (${lost} other value${lost > 1 ? "s" : ""} removed; Ctrl+Z to undo).` : "Merged and centred " + rangeA1(rng) + ".", lost ? "warn" : undefined);
+  };
+  const applyBorders = (kind) => {
+    const patch = {};
+    forSel((r, c, a) => {
+      const cur = sheet.cells[a] || {}; const st = { ...(cur.s || {}) }; const top = r === rng.r1, bot = r === rng.r2, lef = c === rng.c1, rig = c === rng.c2;
+      const set = (k, v) => { if (v) st[k] = v; else delete st[k]; };
+      if (kind === "none") { ["bt", "bb", "bl", "br"].forEach((k) => delete st[k]); }
+      else if (kind === "all") { set("bt", 1); set("bb", 1); set("bl", 1); set("br", 1); }
+      else if (kind === "outer" || kind === "thickouter") { const w2 = kind === "thickouter" ? 2 : 1; if (top) set("bt", w2); if (bot) set("bb", w2); if (lef) set("bl", w2); if (rig) set("br", w2); }
+      else if (kind === "bottom" || kind === "thickbottom") { if (bot) set("bb", kind === "thickbottom" ? 2 : 1); }
+      else if (kind === "top") { if (top) set("bt", 1); }
+      else if (kind === "topbottom") { if (top) set("bt", 1); if (bot) set("bb", 1); }
+      patch[a] = { v: cur.v ?? "", s: st };
+    });
+    setCells(patch, { noLog: true }); toast((BORDER_PRESETS.find((b) => b[0] === kind) || [0, "Borders"])[1] + " applied.");
+  };
+  const hideRows = () => { const list = []; for (let r = rng.r1; r <= rng.r2; r++) list.push(r); updSheet((s) => ({ ...s, hiddenRows: [...new Set([...(s.hiddenRows || []), ...list])] })); toast(`Hid row${list.length > 1 ? "s" : ""} ${rng.r1 + 1}${list.length > 1 ? "–" + (rng.r2 + 1) : ""}. Right-click → Unhide all to show again.`); };
+  const hideCols = () => { const list = []; for (let c = rng.c1; c <= rng.c2; c++) list.push(c); updSheet((s) => ({ ...s, hiddenCols: [...new Set([...(s.hiddenCols || []), ...list])] })); toast(`Hid column${list.length > 1 ? "s" : ""} ${colName(rng.c1)}${list.length > 1 ? "–" + colName(rng.c2) : ""}.`); };
+  const groupRows = () => { const exists = (sheet.groups || []).findIndex((g2) => g2.r1 === rng.r1 && g2.r2 === rng.r2); if (exists >= 0) { updSheet((s) => ({ ...s, groups: s.groups.filter((_, i) => i !== exists) })); return toast("Group removed."); } updSheet((s) => ({ ...s, groups: [...(s.groups || []), { r1: rng.r1, r2: rng.r2, collapsed: false }] })); toast(`Grouped rows ${rng.r1 + 1}–${rng.r2 + 1}. Use − / + in the row numbers to collapse.`); };
+  const tableAtSel = () => (sheet.tables || []).find((t) => { const g2 = parseRangeA1(t.range); return g2 && sel.ar >= g2.r1 && sel.ar <= g2.r2 && sel.ac >= g2.c1 && sel.ac <= g2.c2; });
+  const createTable = ({ name, range, totals, banded }) => {
+    const g2 = parseRangeA1(range); let rangeOut = range; const patch = {};
+    if (totals) { const tr = g2.r2 + 1; let blocked = false; for (let c = g2.c1; c <= g2.c2; c++) { const cl = sheet.cells[A(tr, c)]; if (cl && cl.v !== "" && cl.v !== undefined) blocked = true; } if (blocked) return toast("The row below the table isn't empty, so there's no room for a total row.", "warn");
+      for (let c = g2.c1; c <= g2.c2; c++) { const head = toStr(values.get(A(g2.r1, c)) ?? ""); let n = 0, t2 = 0; for (let r = g2.r1 + 1; r <= g2.r2; r++) { const v = values.get(A(r, c)); if (v !== undefined && v !== null && v !== "") { t2++; if (typeof v === "number") n++; } } const numeric = t2 && n / t2 > 0.7; const st = (sheet.cells[A(g2.r2, c)] || {}).s; if (c === g2.c1) patch[A(tr, c)] = { v: "Total", s: { b: 1 } }; else if (numeric && head) patch[A(tr, c)] = { v: `=SUBTOTAL(109,${name}[${head}])`, s: { ...(st && st.fmt ? { fmt: st.fmt } : {}), b: 1 } }; }
+      rangeOut = rangeA1({ ...g2, r2: tr }); }
+    commit((w) => mapSheet(commitCells(w, sheet.id, patch, { noAuto: true }), sheet.id, (s) => ({ ...s, tables: [...(s.tables || []).filter((x) => x.name !== name), { name, range: rangeOut, totals, banded, slicers: [] }] })));
+    toast(`Table ${name} created. Use ${name}[Column] in formulas.`);
+  };
+  const updTable = (name, fn) => updSheet((s) => ({ ...s, tables: (s.tables || []).map((t) => (t.name === name ? fn(t) : t)) }));
+  const setSlice = (tname, c, list) => updSheet((s) => { const sl = { ...(s.slice || {}) }; const t = { ...(sl[tname] || {}) }; if (list && list.length) t[c] = list; else delete t[c]; sl[tname] = t; return { ...s, slice: sl }; }, { noHistory: true });
+  const toggleSlice = (tname, c, key, multi) => { const cur = ((sheet.slice || {})[tname] || {})[c] || []; let next; if (multi) next = cur.includes(key) ? cur.filter((k) => k !== key) : [...cur, key]; else next = cur.length === 1 && cur[0] === key ? [] : [key]; setSlice(tname, c, next); };
+  const sortTable = (t, c, dir) => { const g2 = tableGeom(t); updSheet((s) => sortSheet(s, values, { r1: g2.dr1, r2: g2.dr2, c1: g2.c1, c2: g2.c2 }, c, dir)); };
+
+  /* ----- comments, locks, validation, macros ----- */
+  const meId = (team.me && team.me.id) || "me";
+  const [mentionSeen, setMentionSeen] = useState(() => LS.get("hmsheets.mentionSeen", 0) || 0);
+  const mentionCount = useMemo(() => { if (!team.me || !team.me.id) return 0; let n = 0; for (const sh of wb.sheets) for (const t of Object.values(sh.comments || {})) for (const m of Object.values((t && t.msgs) || {})) if (m && m.by !== team.me.id && m.ts > mentionSeen && String(m.t).includes("@[" + team.me.id + "]")) n++; return n; }, [wb.sheets, team.me, mentionSeen]);
+  const addComment = (addr, text) => { const now = Date.now(); const existing = Object.entries(sheet.comments || {}).find(([, t]) => t && t.addr === addr && !t.resolved); updSheet((x) => { const cm = { ...(x.comments || {}) }; if (existing) { const [tid, t] = existing; cm[tid] = { ...t, msgs: { ...t.msgs, [uid()]: { by: meId, t: text, ts: now } } }; } else cm[uid()] = { addr, resolved: false, ts: now, by: meId, msgs: { [uid()]: { by: meId, t: text, ts: now } } }; return { ...x, comments: cm }; }, { noHistory: true }); };
+  const replyComment = (sid2, tid, text) => updSheet((x) => { const t = (x.comments || {})[tid]; if (!t) return x; return { ...x, comments: { ...x.comments, [tid]: { ...t, msgs: { ...t.msgs, [uid()]: { by: meId, t: text, ts: Date.now() } } } } }; }, { noHistory: true }, sid2);
+  const resolveComment = (sid2, tid, v) => updSheet((x) => { const t = (x.comments || {})[tid]; if (!t) return x; return { ...x, comments: { ...x.comments, [tid]: { ...t, resolved: v } } }; }, { noHistory: true }, sid2);
+  const deleteComment = (sid2, tid) => updSheet((x) => { const cm = { ...(x.comments || {}) }; delete cm[tid]; return { ...x, comments: cm }; }, { noHistory: true }, sid2);
+  const searchPeople = async (q) => { const u = userRef.current; if (!u || teamRef.current.mode !== "live") return []; try { const hits = await u.search(q || ""); return (hits || []).filter((h) => h && h.id && h.id !== meId).map((h) => ({ id: h.id, name: h.name || "", color: h.color })); } catch (e) { return []; } };
+  const addProtect = (pr) => { commit((w) => mapSheet(w, sheet.id, (x) => ({ ...x, protect: [...(x.protect || []), pr] }))); toast(`Locked ${pr.range}. ${team.mode === "live" ? "Only the Owner and Editors can change it now." : "It will stay locked when you share the workbook."}`); };
+  const removeProtect = (id) => { commit((w) => mapSheet(w, sheet.id, (x) => ({ ...x, protect: (x.protect || []).filter((p0) => p0.id !== id) }))); toast("Range unlocked."); };
+  const saveValidation = (spec) => { updSheet((x) => { const v = { ...x.validation }; forSel((r, c, a) => { const dr = r - rng.r1, dc = c - rng.c1; if (spec.list) v[a] = spec.list; else if (spec.src) v[a] = { src: shiftFormula(spec.src, dr, dc) }; else v[a] = { rule: shiftFormula(spec.rule, dr, dc), msg: spec.msg, strict: spec.strict }; }); return { ...x, validation: v }; }); toast("Validation applied to " + rangeA1(rng) + "."); };
+  const recRef = useRef(null); const [recording, setRecording] = useState(null);
+  const startRecording = (name) => { recRef.current = { id: uid(), name, steps: [{ t: "sheet", name: sheet.name }] }; setRecording({ ...recRef.current }); toast(`Recording "${name}". Do the steps, then press Stop.`); };
+  const stopRecording = () => { const m = recRef.current; recRef.current = null; setRecording(null); if (!m || m.steps.length < 2) return toast("Nothing was recorded.", "warn"); commit((w) => ({ ...w, macros: [...(w.macros || []), m] })); toast(`Macro "${m.name}" saved with ${m.steps.length - 1} steps.`); };
+  const runMacro = async (m) => {
+    toast(`Running "${m.name}"…`); const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+    for (const st of m.steps) {
+      if (st.t === "sheet") { const shx = wbRef.current.sheets.find((x) => x.name === st.name); if (shx) { setActiveId(shx.id); await wait(80); } continue; }
+      const shx = st.sheet ? wbRef.current.sheets.find((x) => x.name === st.sheet) : null;
+      if (st.t === "set") { const p0 = parseA1(st.addr); if (shx && p0) writeRaw(shx.id, p0.r, p0.c, st.v, { noRecord: true }); await wait(40); continue; }
+      if (st.t === "action") { if (shx) setActiveId(shx.id); const g2 = parseRangeA1(st.range); if (g2) setSel({ ar: g2.r1, ac: g2.c1, fr: g2.r2, fc: g2.c2 }); await wait(90); H.runActionLatest(st.id, st.id.startsWith("style:") ? { val: st.val } : true); await wait(90); }
+    }
+    toast(`Macro "${m.name}" finished. Ctrl+Z undoes it step by step.`);
+  };
+
+  /* ----- analysis tools ----- */
+  const saveName = (n, def, desc) => {
+    const m = /^=\s*(?:'((?:[^']|'')+)'|([A-Za-z_][\w.]*))?!?\s*(\$?[A-Za-z]{1,3}\$?\d+(?::\$?[A-Za-z]{1,3}\$?\d+)?)\s*$/.exec(def);
+    let entry;
+    if (m && (m[1] || m[2] || /^=\s*\$?[A-Za-z]{1,3}\$?\d+/.test(def))) { const shn = m[1] ? m[1].replace(/''/g, "'") : m[2]; const shx = shn ? wb.sheets.find((x) => x.name.toLowerCase() === shn.toLowerCase()) : sheet; if (!shx) return toast("No sheet named " + shn, "warn"); entry = { sheet: shx.id, ref: m[3].replace(/\$/g, "") }; }
+    else entry = { formula: def, ...(desc ? { desc } : {}) };
+    commit((w) => { const names = { ...w.names }; const old = Object.keys(names).find((k) => k.toLowerCase() === n.toLowerCase()); if (old) delete names[old]; names[n] = entry; return { ...w, names }; });
+    toast(entry.formula && /LAMBDA/i.test(entry.formula) ? `${n} is now a function. Use =${n}(…) anywhere.` : `${n} saved.`);
+  };
+  const createForecast = ({ tl, vr, periods, season, conf }) => {
+    const gT = parseRangeA1(tl), gV = parseRangeA1(vr); const pts = [];
+    for (let k = 0; k <= gT.r2 - gT.r1; k++) { const d = toDate(values.get(A(gT.r1 + k, gT.c1)) ?? null); const v = values.get(A(gV.r1 + k, gV.c1)); if (!isErr(d) && typeof v === "number") pts.push([d, v]); }
+    if (pts.length < 5) return toast("Need at least 5 dated numeric rows to forecast.", "warn");
+    pts.sort((a, b) => a[0] - b[0]); const steps = pts.slice(1).map((p, i) => p[0] - pts[i][0]).sort((a, b) => a - b); const step = steps[Math.floor(steps.length / 2)] || 1;
+    const vHead = toStr(values.get(A(gV.r1 - 1, gV.c1)) ?? "") || "Value"; const vFmt = ((sheet.cells[A(gV.r1, gV.c1)] || {}).s || {}).fmt;
+    const cells = {}; const H = { b: 1, bg: "head" }; const n = pts.length; const last = n + 1;
+    ["Date", vHead, "Forecast", "Lower bound", "Upper bound"].forEach((h, c) => { cells[A(0, c)] = { v: h, s: H }; });
+    const vs = vFmt ? { fmt: vFmt } : undefined;
+    pts.forEach(([d, v], i) => { cells[A(i + 1, 0)] = { v: String(d), s: { fmt: "date" } }; cells[A(i + 1, 1)] = { v: String(v), ...(vs ? { s: vs } : {}) }; });
+    cells[A(n, 2)] = { v: "=B" + last, ...(vs ? { s: vs } : {}) }; cells[A(n, 3)] = { v: "=B" + last, ...(vs ? { s: vs } : {}) }; cells[A(n, 4)] = { v: "=B" + last, ...(vs ? { s: vs } : {}) };
+    const Y = `$B$2:$B$${last}`, X = `$A$2:$A$${last}`;
+    for (let k = 1; k <= periods; k++) { const r = n + k; const rr = r + 1; cells[A(r, 0)] = { v: String(pts[n - 1][0] + k * step), s: { fmt: "date" } }; cells[A(r, 2)] = { v: `=FORECAST.ETS(A${rr},${Y},${X},${season})`, ...(vs ? { s: vs } : {}) }; cells[A(r, 3)] = { v: `=C${rr}-FORECAST.ETS.CONFINT(A${rr},${Y},${X},${conf},${season})`, ...(vs ? { s: vs } : {}) }; cells[A(r, 4)] = { v: `=C${rr}+FORECAST.ETS.CONFINT(A${rr},${Y},${X},${conf},${season})`, ...(vs ? { s: vs } : {}) }; }
+    cells.G1 = { v: "Seasonality (periods)", s: H }; cells.G2 = { v: `=FORECAST.ETS.SEASONALITY(${Y},${X})` }; cells.G4 = { v: "Confidence", s: H }; cells.G5 = { v: String(conf), s: { fmt: "pct" } };
+    const sh = addSheet("Forecast · " + vHead.replace(/\s*\(.*?\)/g, "").slice(0, 24), cells);
+    commit((w) => mapSheet(w, sh.id, (x) => ({ ...x, colW: { 0: 110, 1: 120, 2: 120, 3: 120, 4: 120, 6: 170 }, charts: [{ id: uid(), type: "line", range: "A1:E" + (n + periods + 1), title: "Forecast · " + vHead, show: null }] })), { noHistory: true });
+    setDrawer("charts"); toast(`Forecast sheet created: ${periods} periods ahead with ${Math.round(conf * 100)}% bounds.`);
+  };
+  const applySolver = (res) => { const byS = {}; res.spec.vars.forEach((v, i) => { (byS[v.sid] = byS[v.sid] || {})[A(v.r, v.c)] = { v: String(+res.x[i].toPrecision(10)) }; }); commit((w) => { let x = w; for (const [sid2, patch] of Object.entries(byS)) x = commitCells(x, sid2, patch, null); return x; }); toast("Solver solution applied. Ctrl+Z restores the original values."); };
+  const saveScenario = (sc) => { commit((w) => ({ ...w, scenarios: [...(w.scenarios || []), sc] })); toast(`Scenario "${sc.name}" saved.`); };
+  const applyScenario = (sc) => { const byS = {}; sc.cells.forEach((c) => { (byS[c.sid] = byS[c.sid] || {})[c.addr] = { v: c.v }; }); commit((w) => { let x = w; for (const [sid2, patch] of Object.entries(byS)) x = commitCells(x, sid2, patch, null); return x; }); toast(`Showing scenario "${sc.name}".`); };
+  const scenarioSummary = (resultsTxt) => {
+    const list = wb.scenarios || []; const results = resultsTxt.split(",").map((x) => parseTargetRef(wb, x.trim(), sheet.id)).filter(Boolean); if (!list.length || !results.length) return;
+    const changing = []; list.forEach((sc) => sc.cells.forEach((c) => { if (!changing.find((x) => x.sid === c.sid && x.addr === c.addr)) changing.push({ sid: c.sid, addr: c.addr }); }));
+    const label = (ref) => { const p = parseA1(ref.addr); return (labelFor(wb, engine, ref.sid, p.r, p.c) || ref.addr) + " (" + ref.addr + ")"; };
+    const valAt = (eng, ref) => { const p = parseA1(ref.addr); return eng.sheetValue(ref.sid, p.r, p.c); };
+    const fmtOf = (ref) => ((((wb.sheets.find((x) => x.id === ref.sid) || {}).cells || {})[ref.addr] || {}).s || {}).fmt;
+    const cells = {}; const H = { b: 1, bg: "head" };
+    cells.A1 = { v: "Scenario summary", s: { b: 1, size: "lg" } }; cells.A3 = { v: "", s: H }; cells.B3 = { v: "Current values", s: H }; list.forEach((sc, j) => { cells[A(2, j + 2)] = { v: sc.name, s: H }; });
+    const engs = list.map((sc) => createEngine(wb, new Map(sc.cells.map((c) => { const p = parseA1(c.addr); return [keyOf(c.sid, p.r, p.c), c.v]; }))));
+    let r = 3; cells[A(r, 0)] = { v: "Changing cells", s: { b: 1, c: "muted" } }; r++;
+    for (const ref of changing) { cells[A(r, 0)] = { v: label(ref) }; const f = fmtOf(ref); const put = (c, v) => { cells[A(r, c)] = { v: typeof v === "number" ? String(v) : toStr(v), ...(f ? { s: { fmt: f } } : {}) }; }; put(1, valAt(engine, ref)); engs.forEach((e2, j) => put(j + 2, valAt(e2, ref))); r++; }
+    cells[A(r, 0)] = { v: "Result cells", s: { b: 1, c: "muted" } }; r++;
+    for (const ref of results) { cells[A(r, 0)] = { v: label(ref), s: { b: 1 } }; const f = fmtOf(ref); const put = (c, v) => { cells[A(r, c)] = { v: typeof v === "number" ? String(v) : isErr(v) ? v.err : toStr(v), s: { b: 1, ...(f ? { fmt: f } : {}) } }; }; put(1, valAt(engine, ref)); engs.forEach((e2, j) => put(j + 2, valAt(e2, ref))); r++; }
+    const sh = addSheet("Scenario Summary", cells); commit((w) => mapSheet(w, sh.id, (x) => ({ ...x, colW: { 0: 280, 1: 150, 2: 150, 3: 150, 4: 150, 5: 150 }, freezeRows: 0, freezeRow: false })), { noHistory: true }); toast("Scenario summary sheet created.");
+  };
+  const loadTransform = (q, out) => {
+    const cells = {}; const H = { b: 1, bg: "head" };
+    out.head.forEach((h, c) => { cells[A(0, c)] = { v: h, s: H }; });
+    out.rows.forEach((row, i) => row.forEach((v, c) => { if (v === null || v === undefined || v === "") return; cells[A(i + 1, c)] = { v: typeof v === "number" ? String(v) : typeof v === "boolean" ? (v ? "TRUE" : "FALSE") : String(v) }; }));
+    if (sheet.query && modal && modal.refresh) { commit((w) => mapSheet(w, sheet.id, (x) => ({ ...x, cells, query: q }))); return toast(`Refreshed: ${out.rows.length} rows.`); }
+    const name = "Query · " + (q.source.table || "Range"); const sh = addSheet(name, cells); commit((w) => mapSheet(w, sh.id, (x) => ({ ...x, query: q })), { noHistory: true }); toast(`Loaded ${out.rows.length} rows. Use "Refresh query" after the source changes.`);
+  };
+  const refreshQuery = () => { if (!sheet.query) return toast("This sheet isn't a query result.", "warn"); const out = runTransform(wb, engine, sheet.query); if (out.error) return toast("Refresh failed: " + out.error, "warn"); const cells = {}; const H = { b: 1, bg: "head" }; out.head.forEach((h, c) => { cells[A(0, c)] = { v: h, s: H }; }); out.rows.forEach((row, i) => row.forEach((v, c) => { if (v === null || v === undefined || v === "") return; cells[A(i + 1, c)] = { v: typeof v === "number" ? String(v) : String(v) }; })); updSheet((x) => ({ ...x, cells })); toast(`Query refreshed: ${out.rows.length} rows.`); };
+  const flashFill = async () => {
+    const c = sel.ac; const b = blockFor(); if (!b) return toast("Type one or two examples in a column next to your data, then run Flash Fill.", "warn");
+    const r1 = Math.max(1, b.r1), r2 = b.r2; const examples = []; const blanks = [];
+    const srcOf = (r) => { const out = []; for (let cc = b.c1; cc <= b.c2; cc++) out.push(cc === c ? "" : toStr(formatValue(values.get(A(r, cc)) ?? null, ((sheet.cells[A(r, cc)] || {}).s || {}).fmt))); return out; };
+    for (let r = r1; r <= r2; r++) { const v = sheet.cells[A(r, c)]; if (v && v.v !== "" && v.v !== undefined && !isFormula(v.v)) examples.push({ r, src: srcOf(r), out: String(v.v) }); else if (!v || v.v === "" || v.v === undefined) blanks.push(r); }
+    if (!examples.length) return toast("Type at least one example of the result in this column first (Ctrl+E fills the rest).", "warn");
+    if (!blanks.length) return toast("Nothing left to fill in this column.");
+    const { prog, run } = flashFillPrograms(examples);
+    if (prog) { const patch = {}; let n = 0; for (const r of blanks) { const t = run(prog, srcOf(r)); if (t !== null && t !== "") { patch[A(r, c)] = { v: t }; n++; } } setCells(patch); logEvent(`Flash Fill filled ${n} cells in column ${colName(c)}`); return toast(`Flash Fill: ${n} cells filled from the pattern.`); }
+    const sample = await getCap("sample");
+    if (!sample) return toast("No simple pattern found, and AI Flash Fill needs Claude (open the page in claude.ai).", "warn");
+    toast("No simple pattern found. Asking Claude to follow your examples…");
+    try {
+      const head = []; for (let cc = b.c1; cc <= b.c2; cc++) head.push(toStr(values.get(A(0, cc)) ?? colName(cc)));
+      const fmtRow = (r) => srcOf(r).map((v, i) => head[i] + "=" + v).filter((x, i) => b.c1 + i !== c).join(" | ");
+      const prompt = `Fill a spreadsheet column by following the user's examples exactly (same format, casing and style).
+Examples:
+${examples.slice(0, 10).map((e) => fmtRow(e.r) + "  →  " + e.out).join("\n")}
+
+Fill these rows:
+${blanks.slice(0, 300).map((r) => "row " + (r + 1) + ": " + fmtRow(r)).join("\n")}
+
+Reply with ONLY JSON: {"values":[{"row":<row>,"value":"<text>"}]}`;
+      const res = await sample(prompt, { modelTier: "default", cache: false }); const m2 = /\{[\s\S]*\}/.exec(res && res.text || ""); const obj = m2 ? JSON.parse(m2[0]) : null;
+      if (!obj || !Array.isArray(obj.values)) throw new Error("bad reply");
+      const patch = {}; obj.values.forEach((x) => { if (typeof x.row === "number" && blanks.includes(x.row - 1)) patch[A(x.row - 1, c)] = { v: String(x.value) }; }); setCells(patch); toast(`AI Flash Fill: ${Object.keys(patch).length} cells filled. Check a few before relying on them.`);
+    } catch (e) { toast("AI Flash Fill failed. Add another example and try again.", "warn"); }
+  };
+  const analyzeMenu = (e) => { const r = e.currentTarget.getBoundingClientRect(); setMenu({ x: r.left, y: r.bottom + 4, items: [
+    { header: "Analyze" }, { label: "Name Manager (LAMBDA functions)…", icon: Tag, run: () => runAction("names") }, { label: "Forecast Sheet…", icon: LineIcon, run: () => runAction("forecast") }, { label: "Solver…", icon: Target, run: () => runAction("solver") }, { label: "What-If Data Table…", icon: Table2, run: () => runAction("datatable") }, { label: "Scenario Manager…", icon: Layers, run: () => runAction("scenarios") }, "-",
+    { header: "Data" }, { label: "Transform data (Power Query)…", icon: Workflow, run: () => runAction("transform") }, sheet.query ? { label: "Refresh query", icon: RotateCcw, run: refreshQuery } : null, { label: "Flash Fill (Ctrl+E)", icon: Wand2, run: flashFill }, { label: "Python in a cell…", icon: Braces, run: () => runAction("python") }, "-", { header: "Team" }, { label: "Macros (record & replay)…", icon: Workflow, run: () => runAction("macros") }, { label: "Lock cells (protected ranges)…", icon: Lock, run: () => runAction("protect") }, { label: "Data validation & dependent dropdowns…", icon: ListFilter, run: () => runAction("validation") },
+  ] }); };
+
   /* ----- action runner (palette, toolbar, copilot) ----- */
-  const runAction = (id) => {
+  const runAction = (id, fromMacro) => {
+    if (recRef.current && !fromMacro && !["macros", "macro:record", "macro:stop", "present", "copilot", "pivot", "audit", "whatif", "snapshots", "comments", "names", "solver", "forecast", "scenarios", "transform", "python", "datatable", "goalseek", "find", "import"].includes(id) && !id.startsWith("export") && !id.startsWith("macro:run:")) {
+      // toggles are recorded as the state they produce, so replaying never flips them back
+      const tog = { "fmt:bold": ["b", activeStyle.b ? null : 1], "fmt:italic": ["i", activeStyle.i ? null : 1], wrap: ["wrap", activeStyle.wrap ? null : 1], "al:l": ["al", activeStyle.al === "l" ? null : "l"], "al:c": ["al", activeStyle.al === "c" ? null : "c"], "al:r": ["al", activeStyle.al === "r" ? null : "r"] };
+      const fm = /^fmt:(inr|lakh|usd|pct|date)$/.exec(id);
+      const step = tog[id] ? { t: "action", id: "style:" + tog[id][0], val: tog[id][1] } : fm ? { t: "action", id: "style:fmt", val: activeStyle.fmt === fm[1] ? null : fm[1] } : { t: "action", id };
+      recRef.current.steps.push({ ...step, range: rangeA1(rng), sheet: sheet.name }); setRecording({ ...recRef.current });
+    }
     if (id.startsWith("fn:")) return insertFunction(id.slice(3));
     if (id.startsWith("hm:")) return hospitality(id.slice(3));
     switch (id) {
@@ -4107,8 +5336,35 @@ function App() {
       case "sort:asc": return doSort("asc"); case "sort:desc": return doSort("desc");
       case "filter:value": return filterByValue("eq"); case "filter:clear": updSheet((s) => ({ ...s, filter: null })); return toast("Filter cleared.");
       case "validation": return setModal({ type: "validation" });
-      case "freeze:row": updSheet((s) => ({ ...s, freezeRow: !s.freezeRow })); return toast(sheet.freezeRow ? "Top row unfrozen." : "Top row frozen.");
-      case "freeze:col": updSheet((s) => ({ ...s, freezeCol: !s.freezeCol })); return toast(sheet.freezeCol ? "First column unfrozen." : "First column frozen.");
+      case "freeze:row": updSheet((s) => ({ ...s, freezeRows: frRows ? 0 : 1, freezeCols: frCols, freezeRow: !frRows })); return toast(frRows ? "Rows unfrozen." : "Top row frozen.");
+      case "freeze:col": updSheet((s) => ({ ...s, freezeCols: frCols ? 0 : 1, freezeRows: frRows, freezeCol: !frCols })); return toast(frCols ? "Columns unfrozen." : "First column frozen.");
+      case "freeze:here": updSheet((s) => ({ ...s, freezeRows: sel.ar, freezeCols: sel.ac, freezeRow: sel.ar > 0, freezeCol: sel.ac > 0 })); return toast(`Frozen ${sel.ar} row${sel.ar === 1 ? "" : "s"} and ${sel.ac} column${sel.ac === 1 ? "" : "s"}.`);
+      case "table:create": return setModal({ type: "table" });
+      case "fmt:custom": return setModal({ type: "nf" });
+      case "merge": return doMerge();
+      case "wrap": return toggleStyle("wrap");
+      case "borders": return applyBorders("all");
+      case "hide:rows": return hideRows();
+      case "hide:cols": return hideCols();
+      case "unhide": updSheet((s) => ({ ...s, hiddenRows: [], hiddenCols: [] })); return toast("All rows and columns shown.");
+      case "group:rows": return groupRows();
+      case "names": return setModal({ type: "names" });
+      case "fmt:italic": return toggleStyle("i");
+      case "al:l": case "al:c": case "al:r": { const k = id.slice(3); return styleSel((x) => ({ ...x, al: x.al === k ? undefined : k })); }
+      case "macros": return setModal({ type: "macros" });
+      case "macro:stop": return stopRecording();
+      case "comments": setDrawer("comments"); return;
+      case "protect": return setModal({ type: "protect" });
+      case "forecast": { let tl = "", vr = ""; const b = blockFor(); if (rng.c2 === rng.c1 + 1 && rng.r2 > rng.r1) { tl = A(rng.r1, rng.c1) + ":" + A(rng.r2, rng.c1); vr = A(rng.r1, rng.c2) + ":" + A(rng.r2, rng.c2); } else if (b) { let dc = -1, nc = -1; for (let c = b.c1; c <= b.c2; c++) { const st = ((sheet.cells[A(b.r1, c)] || {}).s || {}); if (dc < 0 && st.fmt === "date") dc = c; else if (dc >= 0 && nc < 0 && typeof values.get(A(b.r1, c)) === "number") nc = c; } if (dc >= 0 && nc >= 0) { tl = A(b.r1, dc) + ":" + A(b.r2, dc); vr = A(b.r1, nc) + ":" + A(b.r2, nc); } } return setModal({ type: "forecast", defaults: { timeline: tl, values: vr } }); }
+      case "solver": { const gd = goalDefaults(); return setModal({ type: "solver", defaults: { obj: gd.target || activeAddr, vars: gd.changing || "" } }); }
+      case "datatable": { const gd = goalDefaults(); return setModal({ type: "datatable", defaults: { result: gd.target, input: gd.changing && /^[A-Z]/.test(gd.changing) && !wb.names[gd.changing] ? gd.changing : (wb.names[gd.changing] ? wb.names[gd.changing].ref : "") } }); }
+      case "scenarios": return setModal({ type: "scenarios" });
+      case "transform": return setModal({ type: "transform", refresh: false });
+      case "query:refresh": return refreshQuery();
+      case "flashfill": return flashFill();
+      case "python": { const cur = sheet.cells[activeAddr]; const m2 = cur && typeof cur.v === "string" && /^=PY\("([\s\S]*)"\)\s*$/.exec(cur.v); return setModal({ type: "python", initial: m2 ? m2[1].replace(/""/g, '"') : null }); }
+      case "zoom:in": return setZoom((z) => Math.min(2, +(z + 0.1).toFixed(2)));
+      case "zoom:out": return setZoom((z) => Math.max(0.5, +(z - 0.1).toFixed(2)));
       case "find": return setModal({ type: "find" });
       case "chart": return addChart(); case "pivot": return setDrawer("pivot"); case "copilot": return setDrawer("copilot");
       case "insights": setDrawer("copilot"); return setCopilotTrigger({ n: Date.now(), text: "Auto-Insights" });
@@ -4131,7 +5387,13 @@ function App() {
       case "form": return sheetTable(sheet, values) ? setModal({ type: "form", preset: {} }) : toast("Add a header row first. The form is built from it.", "warn");
       case "automations": return sheetTable(sheet, values) ? setModal({ type: "automations" }) : toast("Add a header row first.", "warn");
       case "aifill": return sheetTable(sheet, values) ? setModal({ type: "aifill" }) : toast("Add a header row and some rows first.", "warn");
-      default: return toast("Unknown action " + id, "warn");
+      default:
+        if (id.startsWith("style:")) { const key = id.slice(6); return styleSel((x) => ({ ...x, [key]: fromMacro && fromMacro.val !== undefined ? fromMacro.val ?? undefined : undefined })); }
+        if (id.startsWith("color:")) return styleSel((x) => ({ ...x, c: id.slice(6) || undefined }));
+        if (id.startsWith("fill:")) return styleSel((x) => ({ ...x, bg: id.slice(5) || undefined }));
+        if (id.startsWith("borders:")) return applyBorders(id.slice(8));
+        if (id.startsWith("macro:run:")) { const m = (wb.macros || []).find((x) => x.id === id.slice(10)); return m ? runMacro(m) : null; }
+        return toast("Unknown action " + id, "warn");
     }
   };
 
@@ -4150,7 +5412,10 @@ function App() {
       isF ? { label: "Goal Seek…", icon: Target, accent: true, run: () => setModal({ type: "goalseek", defaults: goalDefaults() }) } : null,
       { label: xray ? "Hide Formula X-Ray" : "Formula X-Ray", icon: ScanEye, accent: true, run: () => setXray((v) => !v) },
       diffMap && diffMap.get(activeAddr) ? { label: "Restore cell from checkpoint", icon: RotateCcw, accent: true, run: () => setCells({ [activeAddr]: { v: diffMap.get(activeAddr).before } }) } : null,
+      activeCell && typeof activeCell.v === "string" && /^=PY\(/i.test(activeCell.v) ? { label: "Edit Python…", icon: Braces, accent: true, run: () => runAction("python") } : null,
       sel.ar > 0 ? { label: "Open row as page", icon: FileText, accent: true, run: () => setRowPage(sel.ar) } : null,
+      { label: cmtMap && cmtMap.get(activeAddr) ? "Show comment thread" : "Comment… (@mention a teammate)", icon: MessageCircle, accent: true, run: () => setDrawer("comments") },
+      { label: lockMap && lockMap.get(activeAddr) ? "Locked range… (unlock)" : "Lock these cells…", icon: Lock, run: () => setModal({ type: "protect" }) },
       { label: (sheet.notes || {})[activeAddr] ? "Edit note…" : "Add note…", icon: StickyNote, run: () => setModal({ type: "note" }) },
       { label: "Edit history for this cell…", icon: ListOrdered, run: () => setModal({ type: "cellhist" }) },
       { label: nameEntry ? `Rename variable “${nameEntry[0]}”…` : "Name this cell (Named Variable)…", icon: Tag, run: () => setModal({ type: "name" }) }, "-",
@@ -4161,6 +5426,18 @@ function App() {
       { label: "Sort small → big / A → Z", icon: ArrowDownAZ, run: () => doSort("asc") }, { label: "Sort big → small / Z → A", icon: ArrowUpAZ, run: () => doSort("desc") },
       { label: `Show only “${formatValue(values.get(activeAddr) ?? null, activeStyle.fmt) || "(blank)"}”`, icon: Filter, run: () => filterByValue("eq") }, { label: `Hide “${formatValue(values.get(activeAddr) ?? null, activeStyle.fmt) || "(blank)"}”`, icon: EyeOff, run: () => filterByValue("neq") },
       sheet.filter ? { label: "Clear filter", icon: Eye, run: () => updSheet((s) => ({ ...s, filter: null })) } : null, "-",
+      { header: "Layout" },
+      { label: frRows || frCols ? "Unfreeze panes" : `Freeze panes above and left of ${activeAddr}`, icon: Snowflake, run: () => (frRows || frCols ? updSheet((s) => ({ ...s, freezeRows: 0, freezeCols: 0, freezeRow: false, freezeCol: false })) : runAction("freeze:here")) },
+      { label: `Hide row${nr > 1 ? "s " + (rng.r1 + 1) + "–" + (rng.r2 + 1) : " " + (rng.r1 + 1)}`, icon: EyeOff, run: hideRows }, { label: `Hide column${nc > 1 ? "s " + colName(rng.c1) + "–" + colName(rng.c2) : " " + colName(rng.c1)}`, icon: EyeOff, run: hideCols },
+      (sheet.hiddenRows || []).length || (sheet.hiddenCols || []).length ? { label: "Unhide all rows and columns", icon: Eye, run: () => runAction("unhide") } : null,
+      nr > 1 ? { label: (sheet.groups || []).some((g2) => g2.r1 === rng.r1 && g2.r2 === rng.r2) ? "Ungroup these rows" : `Group rows ${rng.r1 + 1}–${rng.r2 + 1} (outline)`, icon: Rows3, run: groupRows } : null,
+      multi ? { label: "Merge & centre", icon: Columns3, run: doMerge } : null,
+      { label: "Custom number format…", icon: Hash, run: () => setModal({ type: "nf" }) },
+      tableAtSel() ? { header: "Table " + tableAtSel().name } : { label: "Format as table…", icon: Table2, run: () => runAction("table:create") },
+      tableAtSel() ? { label: "Add slicer for this column", icon: Filter, run: () => { const t = tableAtSel(); updTable(t.name, (x) => ({ ...x, slicers: [...new Set([...(x.slicers || []), sel.ac])] })); } } : null,
+      tableAtSel() ? { label: tableAtSel().totals ? "Remove total row" : "Add total row", icon: Calculator, run: () => { const t = tableAtSel(); const g2 = parseRangeA1(t.range); if (t.totals) { const patch = {}; for (let c = g2.c1; c <= g2.c2; c++) patch[A(g2.r2, c)] = null; commit((w) => mapSheet(commitCells(w, sheet.id, patch, { noAuto: true }), sheet.id, (s) => ({ ...s, tables: s.tables.map((x) => (x.name === t.name ? { ...x, totals: false, range: rangeA1({ ...g2, r2: g2.r2 - 1 }) } : x)) }))); } else createTable({ name: t.name, range: t.range, totals: true, banded: t.banded !== false }); } } : null,
+      tableAtSel() ? { label: "Convert table to normal range", icon: Eraser, run: () => { const t = tableAtSel(); updSheet((s) => ({ ...s, tables: s.tables.filter((x) => x.name !== t.name) })); toast(`${t.name} is now a normal range. Formulas using ${t.name}[…] will show #REF!.`, "warn"); } } : null,
+      "-",
       { label: "Conditional formatting…", icon: Highlighter, run: () => setModal({ type: "cf" }) }, { label: "Dropdown list…", icon: ListFilter, run: () => setModal({ type: "validation" }) },
       multi ? { label: "Insert chart from selection", icon: BarChart3, run: addChart } : null,
     ];
@@ -4213,7 +5490,8 @@ function App() {
       }
       if (edit) commitEdit(0, 0);
       if (act === "toggle") { e.preventDefault(); const a = A(r, c); const v = values.get(a); select(r, c); setCells({ [a]: { v: v === true ? "FALSE" : "TRUE" } }); focusGrid(); return; }
-      if (act === "dd") { e.preventDefault(); select(r, c); const opts = sheet.validation[A(r, c)] || []; const rect = e.target.closest("td").getBoundingClientRect(); setMenu({ x: rect.left, y: rect.bottom + 2, items: [{ header: "Choose value" }, ...opts.map((o) => ({ label: o, icon: CircleDot, run: () => writeRaw(sheet.id, r, c, o) })), "-", { label: "Clear", icon: Eraser, run: () => writeRaw(sheet.id, r, c, "") }] }); return; }
+      if (act === "tf") { e.preventDefault(); const t = (sheet.tables || []).find((x) => { const g2 = parseRangeA1(x.range); return g2 && g2.r1 === r && c >= g2.c1 && c <= g2.c2; }); if (t) { const rect = e.target.closest("td").getBoundingClientRect(); setTfPop({ x: rect.left, y: rect.bottom + 2, t: t.name, c }); } return; }
+      if (act === "dd") { e.preventDefault(); select(r, c); const opts = valOpts(A(r, c)) || []; const rect = e.target.closest("td").getBoundingClientRect(); setMenu({ x: rect.left, y: rect.bottom + 2, items: [{ header: "Choose value" }, ...opts.map((o) => ({ label: o, icon: CircleDot, run: () => writeRaw(sheet.id, r, c, o) })), "-", { label: "Clear", icon: Eraser, run: () => writeRaw(sheet.id, r, c, "") }] }); return; }
       e.preventDefault(); select(r, c, e.shiftKey); drag.current = { mode: "sel" }; focusGrid();
     },
     cellMouseOver(r, c) {
@@ -4243,6 +5521,8 @@ function App() {
     rowHeaderDown(r, e) { if (edit) commitEdit(0, 0); e.preventDefault(); if (e.shiftKey) setSel((s) => ({ ...s, fr: r, fc: sheet.cols - 1, ac: 0 })); else setSel({ ar: r, ac: 0, fr: r, fc: sheet.cols - 1 }); focusGrid(); },
     selectAll() { setSel({ ar: 0, ac: 0, fr: sheet.rows - 1, fc: sheet.cols - 1 }); focusGrid(); },
     colResizeStart(c, e) { e.preventDefault(); pushHistory(); drag.current = { mode: "resizeCol", c, x: e.clientX, start: sheet.colW[c] || DEFAULT_W, sid: sheet.id }; document.body.style.cursor = "col-resize"; },
+    toggleGroup(i) { updSheet((s) => ({ ...s, groups: (s.groups || []).map((g2, j) => (j === i ? { ...g2, collapsed: !g2.collapsed } : g2)) })); },
+    autoFitRow(r) { let h = DEFAULT_H; for (let c = 0; c < sheet.cols; c++) { const cl = sheet.cells[A(r, c)]; if (!cl || !cl.s || !cl.s.wrap) continue; const t = formatValue(values.get(A(r, c)) ?? null, cl.s.fmt); const w2 = sheet.colW[c] || DEFAULT_W; const lines = Math.ceil((t.length * 7.2) / Math.max(30, w2 - 12)); h = Math.max(h, lines * 16 + 8); } updSheet((s) => ({ ...s, rowH: { ...s.rowH, [r]: Math.min(400, h) } })); },
     rowResizeStart(r, e) { e.preventDefault(); pushHistory(); drag.current = { mode: "resizeRow", r, y: e.clientY, start: sheet.rowH[r] || DEFAULT_H, sid: sheet.id }; document.body.style.cursor = "row-resize"; },
     autoFit(c) {
       const cv = document.createElement("canvas").getContext("2d"); cv.font = "13px Inter, system-ui, sans-serif"; let w = 40;
@@ -4250,12 +5530,13 @@ function App() {
       updSheet((s) => ({ ...s, colW: { ...s.colW, [c]: Math.min(520, Math.ceil(w)) } })); toast("Column " + colName(c) + " fitted to content.");
     },
     commitPending(dr, dc) { commitEdit(dr, dc); },
+    runActionLatest(id, fromMacro) { runAction(id, fromMacro); },
     sliderStart() { pushHistory(); },
     sliderChange(r, c, v) { commit((wk) => mapSheet(wk, sheet.id, (s) => patchCells(s, { [A(r, c)]: { v: String(v) } })), { noHistory: true }); },
   });
   const api = useMemo(() => ({
     cellMouseDown: (...a) => H.cellMouseDown(...a), cellMouseOver: (...a) => H.cellMouseOver(...a), cellDblClick: (...a) => H.cellDblClick(...a), cellContext: (...a) => H.cellContext(...a), cellTouch: (...a) => H.cellTouch(...a),
-    colHeaderDown: (...a) => H.colHeaderDown(...a), rowHeaderDown: (...a) => H.rowHeaderDown(...a), selectAll: () => H.selectAll(), colResizeStart: (...a) => H.colResizeStart(...a), rowResizeStart: (...a) => H.rowResizeStart(...a), autoFit: (c) => H.autoFit(c),
+    colHeaderDown: (...a) => H.colHeaderDown(...a), rowHeaderDown: (...a) => H.rowHeaderDown(...a), selectAll: () => H.selectAll(), colResizeStart: (...a) => H.colResizeStart(...a), toggleGroup: (i) => H.toggleGroup(i), autoFitRow: (r) => H.autoFitRow(r), rowResizeStart: (...a) => H.rowResizeStart(...a), autoFit: (c) => H.autoFit(c),
     sliderStart: (...a) => H.sliderStart(...a), sliderChange: (...a) => H.sliderChange(...a),
   }), []); // eslint-disable-line
   useEffect(() => { const up = () => H.mouseUp(); const mv = (e) => H.mouseMove(e); window.addEventListener("mouseup", up); window.addEventListener("mousemove", mv); return () => { window.removeEventListener("mouseup", up); window.removeEventListener("mousemove", mv); }; }, []); // eslint-disable-line
@@ -4296,6 +5577,7 @@ function App() {
     if (mod && (k === "a" || k === "A")) { e.preventDefault(); H.selectAll(); return; }
     if (mod && k === ";") { e.preventDefault(); const d = new Date(); writeRaw(sheet.id, sel.ar, sel.ac, d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0")); return; }
     if (e.altKey && (k === "=" || e.code === "Equal")) { e.preventDefault(); insertFunction("SUM"); return; }
+    if (mod && (k === "e" || k === "E")) { e.preventDefault(); flashFill(); return; }
     if (mod && (k === "d" || k === "D")) { e.preventDefault(); if (rng.r2 > rng.r1) updSheet((s) => fillFrom(s, { ...rng, r2: rng.r1 }, rng)); return; }
     if (k === " " && activeStyle.type === "checkbox") { e.preventDefault(); setCells({ [activeAddr]: { v: values.get(activeAddr) === true ? "FALSE" : "TRUE" } }); return; }
     if (k.length === 1 && !mod && !e.altKey) { e.preventDefault(); if (sheet.sliders[activeAddr]) return toast("This cell is a slider. Drag it, or remove the slider to type.", "warn"); startEdit(sel.ar, sel.ac, k, "cell", "enter"); }
@@ -4345,7 +5627,7 @@ function App() {
     { label: "New blank workbook", icon: FilePlus2, run: () => runAction("wb:new") }, { label: "Reload Hospitality Minds sample", icon: RotateCcw, run: () => runAction("wb:sample") },
     customLogo ? { label: "Remove uploaded logo", icon: ImageIcon, run: () => { setCustomLogo(null); LS.del("hmsheets.logo"); } } : null,
   ] }); };
-  const colorMenu = (e, kind) => { const r = e.currentTarget.getBoundingClientRect(); const list = kind === "text" ? TEXT_SWATCH : FILL_SWATCH; setMenu({ x: r.left, y: r.bottom + 4, items: [{ header: kind === "text" ? "Text colour" : "Fill colour" }, ...list.map(([k, label, cls]) => ({ label, icon: () => <span className={"inline-block h-3.5 w-3.5 rounded-sm border border-slate-300 dark:border-slate-600 " + cls} />, run: () => styleSel((s) => ({ ...s, [kind === "text" ? "c" : "bg"]: k || undefined })) }))] }); };
+  const colorMenu = (e, kind) => { const r = e.currentTarget.getBoundingClientRect(); const list = kind === "text" ? TEXT_SWATCH : FILL_SWATCH; setMenu({ x: r.left, y: r.bottom + 4, items: [{ header: kind === "text" ? "Text colour" : "Fill colour" }, ...list.map(([k, label, cls]) => ({ label, icon: () => <span className={"inline-block h-3.5 w-3.5 rounded-sm border border-slate-300 dark:border-slate-600 " + cls} />, run: () => runAction((kind === "text" ? "color:" : "fill:") + k) }))] }); };
   const typeMenu = (e) => { const r = e.currentTarget.getBoundingClientRect(); setMenu({ x: r.left, y: r.bottom + 4, items: [{ header: "Smart cell type" }, { label: "Checkbox", icon: CheckSquare, run: () => setType("checkbox") }, { label: "Status pill", icon: Tag, run: () => setType("status") }, { label: "Progress bar", icon: Gauge, run: () => setType("progress") }, { label: "Live slider…", icon: SlidersHorizontal, run: () => sliderFor(sel.ar, sel.ac) }, "-", { label: "Plain cell", icon: Type, run: () => setType(null) }] }); };
   const tabMenu = (e, s) => { e.preventDefault(); setMenu({ x: e.clientX, y: e.clientY - 120, items: [{ label: "Rename", icon: Pencil, run: () => setTabEdit({ id: s.id, name: s.name }) }, { label: "Duplicate", icon: Copy, run: () => duplicateSheet(s.id) }, { label: "Delete", icon: Trash2, disabled: wb.sheets.length < 2, run: () => setModal({ type: "confirm", title: `Delete "${s.name}"?`, body: "Formulas on other sheets that point here will show #REF!. Undo (Ctrl+Z) restores it.", confirm: "Delete sheet", danger: true, run: () => deleteSheet(s.id) }) }] }); };
 
@@ -4380,6 +5662,8 @@ function App() {
             <IconBtn icon={Table2} label="Pivot" active={drawerOpen("pivot")} onClick={() => toggleDrawer("pivot")}><span className="hidden xl:inline">Pivot</span></IconBtn>
             <IconBtn icon={BarChart3} label="Charts" active={drawerOpen("charts")} onClick={() => toggleDrawer("charts")}><span className="hidden xl:inline">Charts</span></IconBtn>
             <IconBtn icon={MessageCircle} label="WhatsApp Summary" onClick={openWhatsApp}><span className="hidden xl:inline">WhatsApp</span></IconBtn>
+            {recording ? <button type="button" onClick={stopRecording} className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-md bg-rose-600 px-2 text-[12px] font-semibold text-white" title="Stop recording and save the macro"><span className="h-2 w-2 animate-pulse rounded-full bg-white" /> Stop ({recording.steps.length - 1})</button> : null}
+            <IconBtn icon={MessageCircle} label={mentionCount ? mentionCount + " new mention(s)" : "Comments"} active={drawer === "comments"} onClick={() => { setDrawer((d) => (d === "comments" ? null : "comments")); if (mentionCount) { const now = Date.now(); setMentionSeen(now); LS.set("hmsheets.mentionSeen", now); } }}>{mentionCount ? <span className="rounded-full bg-violet-600 px-1.5 text-[10px] font-bold text-white">{mentionCount}</span> : null}</IconBtn>
             <TeamBadge team={team} whoName={whoName} />
             <IconBtn icon={dark ? Sun : Moon} label={dark ? "Light mode" : "Dark mode"} onClick={() => setDark((d) => !d)} />
           </div>
@@ -4393,29 +5677,36 @@ function App() {
         {team.mode === "slow" ? <div className="hm-gutter border-b border-slate-200 bg-slate-50 py-1.5 text-[12.5px] text-slate-600 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-300">Can't reach the team workspace yet. You're seeing this device's copy; it updates when the connection comes back.</div> : null}
         {/* formatting & power strip */}
         <div className="hm-gutter flex items-center gap-0.5 overflow-x-auto border-b border-slate-200 bg-white py-1 dark:border-slate-800 dark:bg-slate-950 hm-scroll" role="toolbar" aria-label="Formatting">
-          <IconBtn icon={Bold} label="Bold" kbd="Ctrl+B" active={!!activeStyle.b} onClick={() => toggleStyle("b")} />
-          <IconBtn icon={Italic} label="Italic" kbd="Ctrl+I" active={!!activeStyle.i} onClick={() => toggleStyle("i")} />
-          <IconBtn icon={AlignLeft} label="Align left" active={activeStyle.al === "l"} onClick={() => styleSel((s) => ({ ...s, al: s.al === "l" ? undefined : "l" }))} />
-          <IconBtn icon={AlignCenter} label="Align centre" active={activeStyle.al === "c"} onClick={() => styleSel((s) => ({ ...s, al: s.al === "c" ? undefined : "c" }))} />
-          <IconBtn icon={AlignRight} label="Align right" active={activeStyle.al === "r"} onClick={() => styleSel((s) => ({ ...s, al: s.al === "r" ? undefined : "r" }))} />
+          <IconBtn icon={Bold} label="Bold" kbd="Ctrl+B" active={!!activeStyle.b} onClick={() => runAction("fmt:bold")} />
+          <IconBtn icon={Italic} label="Italic" kbd="Ctrl+I" active={!!activeStyle.i} onClick={() => runAction("fmt:italic")} />
+          <IconBtn icon={AlignLeft} label="Align left" active={activeStyle.al === "l"} onClick={() => runAction("al:l")} />
+          <IconBtn icon={AlignCenter} label="Align centre" active={activeStyle.al === "c"} onClick={() => runAction("al:c")} />
+          <IconBtn icon={AlignRight} label="Align right" active={activeStyle.al === "r"} onClick={() => runAction("al:r")} />
           <IconBtn icon={Palette} label="Text colour" onClick={(e) => colorMenu(e, "text")} />
           <IconBtn icon={PaintBucket} label="Fill colour" onClick={(e) => colorMenu(e, "fill")} />
           <Divider />
-          <IconBtn icon={IndianRupee} label="₹ Indian format (Lakh/Crore grouping)" active={activeStyle.fmt === "inr"} onClick={() => setFmt("inr")} />
-          <IconBtn label="₹ Lakh / Crore short" active={activeStyle.fmt === "lakh"} onClick={() => setFmt("lakh")}><span className="text-[11.5px] font-bold">L/Cr</span></IconBtn>
-          <IconBtn icon={DollarSign} label="US Dollar format" active={activeStyle.fmt === "usd"} onClick={() => setFmt("usd")} />
-          <IconBtn icon={Percent} label="Percent format" active={activeStyle.fmt === "pct"} onClick={() => setFmt("pct")} />
-          <IconBtn icon={CalendarDays} label="Date format" active={activeStyle.fmt === "date"} onClick={() => setFmt("date")} />
+          <IconBtn icon={IndianRupee} label="₹ Indian format (Lakh/Crore grouping)" active={activeStyle.fmt === "inr"} onClick={() => runAction("fmt:inr")} />
+          <IconBtn label="₹ Lakh / Crore short" active={activeStyle.fmt === "lakh"} onClick={() => runAction("fmt:lakh")}><span className="text-[11.5px] font-bold">L/Cr</span></IconBtn>
+          <IconBtn icon={DollarSign} label="US Dollar format" active={activeStyle.fmt === "usd"} onClick={() => runAction("fmt:usd")} />
+          <IconBtn icon={Percent} label="Percent format" active={activeStyle.fmt === "pct"} onClick={() => runAction("fmt:pct")} />
+          <IconBtn icon={CalendarDays} label="Date format" active={activeStyle.fmt === "date"} onClick={() => runAction("fmt:date")} />
           <IconBtn icon={CheckSquare} label="Smart cell type" active={!!activeStyle.type} onClick={typeMenu}><ChevronDown size={12} /></IconBtn>
           <Divider />
-          <IconBtn icon={Snowflake} label={sheet.freezeRow ? "Unfreeze top row" : "Freeze top row"} active={sheet.freezeRow} onClick={() => runAction("freeze:row")} />
+          <IconBtn icon={Snowflake} label={frRows ? "Unfreeze rows" : "Freeze top row"} active={!!frRows} onClick={() => runAction("freeze:row")} />
           <IconBtn icon={Highlighter} label="Conditional formatting" onClick={() => setModal({ type: "cf" })} />
-          <IconBtn icon={ArrowDownAZ} label="Sort small to big" onClick={() => doSort("asc")} />
-          <IconBtn icon={CopyMinus} label="Remove duplicates" onClick={doDedupe} />
+          <IconBtn icon={ArrowDownAZ} label="Sort small to big" onClick={() => runAction("sort:asc")} />
+          <IconBtn icon={CopyMinus} label="Remove duplicates" onClick={() => runAction("dedupe")} />
+          <Divider />
+          <IconBtn icon={Table2} label="Format as table" active={!!tableAtSel()} onClick={() => runAction("table:create")} />
+          <IconBtn label="Merge & centre" onClick={() => runAction("merge")}><span className="text-[11px] font-bold">⇔</span></IconBtn>
+          <IconBtn label="Borders" onClick={(e) => { const r = e.currentTarget.getBoundingClientRect(); setMenu({ x: r.left, y: r.bottom + 4, items: [{ header: "Borders" }, ...BORDER_PRESETS.map(([k, l]) => ({ label: l, icon: Rows3, run: () => runAction("borders:" + k) }))] }); }}><span className="text-[13px] font-bold leading-none">▦</span></IconBtn>
+          <IconBtn label="Wrap text" active={!!activeStyle.wrap} onClick={() => runAction("wrap")}><span className="text-[11px] font-bold">↵ab</span></IconBtn>
+          <IconBtn icon={Hash} label="Custom number format" active={!!activeStyle.nf} onClick={() => setModal({ type: "nf" })} />
           <Divider />
           <span className="ml-auto" />
           <IconBtn icon={SlidersHorizontal} label="What-If sliders" active={drawerOpen("whatif")} onClick={() => toggleDrawer("whatif")}><span className="hidden lg:inline">What-If</span></IconBtn>
           <IconBtn icon={Target} label="Goal Seek" onClick={() => runAction("goalseek")}><span className="hidden lg:inline">Goal Seek</span></IconBtn>
+          <IconBtn icon={Sigma} label="Analyze: Solver, Forecast, Scenarios, Transform, Python" onClick={analyzeMenu}><span className="hidden lg:inline">Analyze</span><ChevronDown size={12} /></IconBtn>
           <IconBtn icon={ShieldCheck} label="Smart Audit" active={drawerOpen("audit")} onClick={() => { setAuditTick((t) => t + 1); toggleDrawer("audit"); }}><span className="hidden lg:inline">Audit</span></IconBtn>
           <IconBtn icon={History} label="Snapshots" active={drawerOpen("snapshots")} onClick={() => toggleDrawer("snapshots")}><span className="hidden lg:inline">Snapshots</span></IconBtn>
           <IconBtn icon={GitCompare} label="Diff vs checkpoint" active={!!diffId} onClick={() => runAction("diff")} />
@@ -4448,6 +5739,7 @@ function App() {
         {xray && xrInfo ? <XRayPanel wb={wb} engine={engine} sid={sheet.id} addr={activeAddr} raw={String(activeRaw)} prec={xrInfo.prec} deps={xrInfo.deps} graph={graph} onJump={jump} onClose={() => setXray(false)} /> : null}
 
         <ViewBar sheet={sheet} onSelect={setView} onAdd={addView} onEdit={(v) => setModal({ type: "viewcfg", view: v })} onForm={() => runAction("form")} onAutomate={() => runAction("automations")} onAI={() => runAction("aifill")} autoCount={(sheet.automations || []).filter((a) => a.on).length} />
+        {!activeView ? <SlicerBar sheet={sheet} values={comp.values} onToggle={toggleSlice} onClear={(t, c) => setSlice(t, c, [])} onRemoveSlicer={(t, c) => updTable(t, (x) => ({ ...x, slicers: (x.slicers || []).filter((k) => k !== c) }))} /> : null}
         {/* zone 3: grid + drawer */}
         <div className="relative flex min-h-0 flex-1">
           <div className="flex min-w-0 flex-1 flex-col">
@@ -4456,7 +5748,7 @@ function App() {
               {activeView.type === "calendar" ? <CalendarView sheet={sheet} values={comp.values} tbl={tbl} view={activeView} onOpen={setRowPage} onMoveDate={(r, c, d) => { const t = ymd(d); writeRaw(sheet.id, r, c, t.y + "-" + String(t.m + 1).padStart(2, "0") + "-" + String(t.d).padStart(2, "0")); }} onNew={(preset) => setModal({ type: "form", preset })} /> : null}
               {activeView.type === "timeline" ? <TimelineView sheet={sheet} values={comp.values} tbl={tbl} view={activeView} onOpen={setRowPage} /> : null}
               {activeView.type === "gallery" ? <GalleryView sheet={sheet} values={comp.values} tbl={tbl} view={activeView} onOpen={setRowPage} onNew={(preset) => setModal({ type: "form", preset })} /> : null}
-            </div>) : activeView ? <div className="flex min-h-0 flex-1 items-center justify-center text-[13px] text-slate-500">This sheet has no table yet. Switch to Grid and add a header row.</div> : <Grid peerMap={peerMap} sheet={sheet} comp={comp} sel={sel} editing={edit && edit.sid === sheet.id ? edit : null} editor={editorEl} hlMap={hlMap} xrMap={xrInfo ? xrInfo.map : null} cfMap={cfMap} diffMap={diffMap} hidden={hidden} api={api} gridRef={gridRef} scrollRef={scrollRef} onKeyDown={gridKey} fillPreview={fillPreview} dark={dark} onAddRows={() => { updSheet((s) => ({ ...s, rows: Math.min(100000, s.rows + 1000) }), { noHistory: true }); toast("Added 1,000 rows."); }} />}
+            </div>) : activeView ? <div className="flex min-h-0 flex-1 items-center justify-center text-[13px] text-slate-500">This sheet has no table yet. Switch to Grid and add a header row.</div> : <Grid peerMap={peerMap} zoom={zoom} hiddenCols={hiddenCols} tableMap={tableMap} groups={sheet.groups} cmtMap={cmtMap} lockMap={lockMap} valOpts={valOpts} sheet={sheet} comp={comp} sel={sel} editing={edit && edit.sid === sheet.id ? edit : null} editor={editorEl} hlMap={hlMap} xrMap={xrInfo ? xrInfo.map : null} cfMap={cfMap} diffMap={diffMap} hidden={hidden} api={api} gridRef={gridRef} scrollRef={scrollRef} onKeyDown={gridKey} fillPreview={fillPreview} dark={dark} onAddRows={() => { updSheet((s) => ({ ...s, rows: Math.min(100000, s.rows + 1000) }), { noHistory: true }); toast("Added 1,000 rows."); }} />}
             {chartDock === "bottom" && (sheet.charts || []).length ? (
               <div className="flex max-h-[300px] shrink-0 gap-3 overflow-x-auto border-t border-slate-200 bg-slate-50 p-3 dark:border-slate-800 dark:bg-slate-950 hm-scroll">
                 {sheet.charts.map((ch) => <div key={ch.id} className="w-[380px] shrink-0"><ChartCard sheet={sheet} comp={comp} chart={ch} dark={dark} height={190} onUpdate={(p) => updSheet((s) => ({ ...s, charts: s.charts.map((c) => (c.id === ch.id ? { ...c, ...p } : c)) }))} onDelete={() => updSheet((s) => ({ ...s, charts: s.charts.filter((c) => c.id !== ch.id) }))} /></div>)}
@@ -4471,6 +5763,7 @@ function App() {
                 {drawer === "charts" ? <ChartsPanel sheet={sheet} comp={comp} dark={dark} selRange={rangeA1(rng)} onAdd={addChart} dock={chartDock} setDock={setChartDock} onUpdate={(id, p) => updSheet((s) => ({ ...s, charts: s.charts.map((c) => (c.id === id ? { ...c, ...p } : c)) }), { noHistory: !!p.title })} onDelete={(id) => updSheet((s) => ({ ...s, charts: s.charts.filter((c) => c.id !== id) }))} /> : null}
                 {drawer === "whatif" ? <WhatIfPanel wb={wb} engine={engine} graph={graph} activeIsNumeric={!!isNumericLiteral} onConvertActive={() => sliderFor(sel.ar, sel.ac)} onJump={jump} onSlideStart={() => pushHistory()} onSlide={(sid, addr, v) => commit((w) => mapSheet(w, sid, (s) => patchCells(s, { [addr]: { v: String(v) } })), { noHistory: true })} onRemove={(sid, addr) => commit((w) => mapSheet(w, sid, (s) => { const sl = { ...s.sliders }; delete sl[addr]; return { ...s, sliders: sl }; }))} /> : null}
                 {drawer === "audit" ? <AuditPanel issues={auditIssues} ranAt={"at " + auditAt} onJump={jump} onFix={fixIssue} onRescan={() => setAuditTick((t) => t + 1)} /> : null}
+                {drawer === "comments" ? <CommentsPanel wb={wb} sid={sheet.id} activeAddr={activeAddr} meId={meId} whoName={(id) => (id === "me" ? "You" : whoName(id))} onAdd={addComment} onReply={replyComment} onResolve={resolveComment} onDelete={deleteComment} onJump={jump} searchPeople={searchPeople} mentionSeen={mentionSeen} live={team.mode === "live"} /> : null}
                 {drawer === "snapshots" ? <SnapshotsPanel wb={wb} diffId={diffId} setDiffId={openDiff} whoName={whoName} onSave={saveSnapshot} onRestore={restoreSnapshot} onDelete={(id) => { commit((w) => ({ ...w, snapshots: w.snapshots.filter((s) => s.id !== id) })); if (diffId === id) setDiffId(null); }} activeSheetId={sheet.id} onJump={jump} /> : null}
               </Drawer>
             </div>) : null}
@@ -4493,6 +5786,7 @@ function App() {
           </div>
           <div className="flex shrink-0 items-center gap-1 text-[12px] tabular-nums">
             {stats.n ? [["Sum", stats.sum], ["Avg", stats.avg], ["Min", stats.min], ["Max", stats.max]].map(([l, v]) => <button key={l} type="button" onClick={() => { copyText(plainNumber(v)); toast(l + " copied: " + plainNumber(v)); }} title={"Copy " + l} className="hidden rounded px-1.5 py-0.5 text-slate-500 hover:bg-amber-50 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-white md:inline"><span className="text-slate-400">{l}</span> <span className="font-semibold text-slate-700 dark:text-slate-200">{fmtStat(v)}</span></button>) : null}
+            <select aria-label="Zoom" id="zoom" value={zoom} onChange={(e) => setZoom(+e.target.value)} className="h-6 rounded border border-slate-200 bg-transparent px-1 text-[11.5px] text-slate-500 dark:border-slate-700">{[0.5, 0.75, 0.9, 1, 1.1, 1.25, 1.5, 2].map((z2) => <option key={z2} value={z2}>{Math.round(z2 * 100)}%</option>)}</select>
             <button type="button" onClick={() => { copyText(String(stats.count)); toast("Count copied: " + stats.count); }} className="rounded px-1.5 py-0.5 text-slate-500 hover:bg-amber-50 dark:text-slate-400 dark:hover:bg-slate-800"><span className="text-slate-400">Count</span> <span className="font-semibold text-slate-700 dark:text-slate-200">{stats.count}</span></button>
             <span className={"ml-1 h-2 w-2 rounded-full " + statusDot} title={saveState === "saved" ? "Saved in this browser" : saveState === "saving" ? "Saving…" : saveState === "toolarge" ? "Too large for browser auto-save. Export to keep your work." : "Browser storage is blocked. Export to keep your work."} />
           </div>
@@ -4500,13 +5794,15 @@ function App() {
       </div>
 
       <input ref={fileRef} id="file-import" type="file" accept=".csv,.tsv,.txt,.json,.xlsx,.xls,.xlsm,.ods" multiple className="hidden" onChange={(e) => { importFiles(e.target.files); e.target.value = ""; }} />
-      {palette ? <CommandPalette initialQuery={palette.q} onClose={() => { setPalette(null); setTimeout(focusGrid, 0); }} onRun={runAction} customWords={customWords} setCustomWords={setCustomWords} /> : null}
+      {palette ? <CommandPalette extraActions={(wb.macros || []).map((m) => ({ id: "macro:run:" + m.id, group: "Macro", label: "Run macro: " + m.name, kw: ["macro", "run " + m.name, m.name], hi: [m.name + " chalao"] }))} initialQuery={palette.q} onClose={() => { setPalette(null); setTimeout(focusGrid, 0); }} onRun={runAction} customWords={customWords} setCustomWords={setCustomWords} /> : null}
       {menu ? <Menu x={menu.x} y={menu.y} items={menu.items} onClose={() => setMenu(null)} /> : null}
       {modal && modal.type === "goalseek" ? <GoalSeekModal wb={wb} sid={sheet.id} defaults={modal.defaults} onClose={() => setModal(null)} onApply={(sid, addr, x) => { commit((w) => mapSheet(w, sid, (s) => patchCells(s, { [addr]: { v: String(+x.toPrecision(12)) } }))); toast("Goal Seek applied to " + addr + "."); }} /> : null}
       {modal && modal.type === "slider" ? <SliderModal addr={modal.addr} value={modal.value} fmt={modal.fmt} existing={modal.existing} onClose={() => setModal(null)} onSave={(cfg) => { const a = modal.addr; updSheet((s) => ({ ...s, sliders: { ...s.sliders, [a]: cfg } })); setDrawer("whatif"); toast("Live slider ready on " + a + ". Drag it in the cell or in the What-If panel."); }} /> : null}
       {modal && modal.type === "cf" ? <CFModal sheet={sheet} range={rangeA1(rng)} onClose={() => setModal(null)} onAdd={(rule) => { updSheet((s) => ({ ...s, cf: [...(s.cf || []), rule] })); toast("Rule added to " + rule.range + "."); }} onDelete={(id) => updSheet((s) => ({ ...s, cf: s.cf.filter((r) => r.id !== id) }))} /> : null}
       {modal && modal.type === "find" ? <FindModal wb={wb} sid={sheet.id} onClose={() => setModal(null)} onJump={jump} onReplace={(f, r, mc, all) => { let n = 0; const re = new RegExp(f.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), mc ? "g" : "gi"); commit((w) => ({ ...w, sheets: w.sheets.map((s) => { if (!all && s.id !== sheet.id) return s; const cells = {}; for (const [a, cell] of Object.entries(s.cells)) { const t = String(cell.v ?? ""); if (re.test(t)) { re.lastIndex = 0; n++; cells[a] = { ...cell, v: t.replace(re, r) }; } else cells[a] = cell; re.lastIndex = 0; } return { ...s, cells }; }) })); toast(`Replaced in ${n} cell${n === 1 ? "" : "s"}.`); }} /> : null}
-      {modal && modal.type === "validation" ? <ValidationModal range={rangeA1(rng)} current={sheet.validation[activeAddr]} onClose={() => setModal(null)} onClear={() => { updSheet((s) => { const v = { ...s.validation }; forSel((r, c, a) => { delete v[a]; }); return { ...s, validation: v }; }); setModal(null); }} onSave={(list) => { updSheet((s) => { const v = { ...s.validation }; forSel((r, c, a) => { v[a] = list; }); return { ...s, validation: v }; }); toast("Dropdown added to " + rangeA1(rng) + "."); }} /> : null}
+      {modal && modal.type === "validation" ? <ValidationModal2 range={rangeA1(rng)} current={sheet.validation[A(rng.r1, rng.c1)]} onClose={() => setModal(null)} onClear={() => { updSheet((s) => { const v = { ...s.validation }; forSel((r, c, a) => { delete v[a]; }); return { ...s, validation: v }; }); }} onSave={saveValidation} /> : null}
+      {modal && modal.type === "protect" ? <ProtectModal sheet={sheet} range={rangeA1(rng)} isAdmin={team.mode !== "live" || team.isAdmin} live={team.mode === "live"} onAdd={addProtect} onRemove={removeProtect} onClose={() => setModal(null)} /> : null}
+      {modal && modal.type === "macros" ? <MacrosModal macros={wb.macros || []} recording={recording} onStart={startRecording} onStop={stopRecording} onRun={runMacro} onDelete={(id) => commit((w) => ({ ...w, macros: (w.macros || []).filter((x) => x.id !== id) }))} onClose={() => setModal(null)} /> : null}
       {modal && modal.type === "note" ? <NoteModal whoName={whoName} addr={activeAddr} current={(sheet.notes || {})[activeAddr]} onClose={() => setModal(null)} onSave={(t) => { const a = activeAddr; updSheet((s) => { const n = { ...(s.notes || {}) }; if (t.trim()) n[a] = { t: t.trim(), ts: Date.now(), by: (team.me && team.me.id) || null }; else delete n[a]; return { ...s, notes: n }; }); toast(t.trim() ? "Note saved on " + a + "." : "Note removed."); }} /> : null}
       {modal && modal.type === "cellhist" ? <CellHistoryModal whoName={whoName} addr={activeAddr} entries={(wb.log || []).filter((x) => x.sid === sheet.id && x.addr === activeAddr)} onClose={() => setModal(null)} onRestore={(v) => { writeRaw(sheet.id, sel.ar, sel.ac, v); setModal(null); toast("Restored the earlier value of " + activeAddr + "."); }} /> : null}
       {modal && modal.type === "viewcfg" && tbl ? <ViewConfigModal sheet={sheet} tbl={tbl} view={modal.view} onClose={() => setModal(null)} onSave={(v) => updSheet((s) => ({ ...s, views: s.views.map((x) => (x.id === v.id ? v : x)) }))} onDelete={(id) => updSheet((s) => ({ ...s, views: s.views.filter((x) => x.id !== id), activeView: s.activeView === id ? "grid" : s.activeView }))} /> : null}
@@ -4516,6 +5812,16 @@ function App() {
       {rowPage !== null && tbl ? <RowPage sheet={sheet} values={comp.values} tbl={tbl} r={rowPage} onClose={() => setRowPage(null)} onSetCell={setPageCell} onSaveBody={savePage}
         onJump={(r) => { setRowPage(null); setView("grid"); jump(sheet.id, A(r, 0)); }}
         onPrev={() => { const i = tbl.rows.findIndex((x) => x.r === rowPage); if (i > 0) setRowPage(tbl.rows[i - 1].r); }} onNext={() => { const i = tbl.rows.findIndex((x) => x.r === rowPage); if (i >= 0 && i < tbl.rows.length - 1) setRowPage(tbl.rows[i + 1].r); }} /> : null}
+      {modal && modal.type === "table" ? <CreateTableModal sheet={sheet} existing={wb.sheets.flatMap((s) => (s.tables || []).map((t) => t.name))} range={(() => { if (rng.r2 > rng.r1) return rangeA1(rng); const b = blockFor(); return b ? rangeA1({ r1: Math.max(0, b.r1 - 1), r2: b.r2, c1: b.c1, c2: b.c2 }) : rangeA1(rng); })()} onCreate={createTable} onClose={() => setModal(null)} /> : null}
+      {modal && modal.type === "nf" ? <NumberFormatModal sample={values.get(activeAddr)} current={activeStyle.nf} onClose={() => setModal(null)} onApply={(code) => { styleSel((s2) => ({ ...s2, nf: code || undefined })); toast(code ? "Custom format applied." : "Custom format cleared."); }} /> : null}
+      {tfPop ? (() => { const t = (sheet.tables || []).find((x) => x.name === tfPop.t); return t ? <TableFilterPopover x={tfPop.x} y={tfPop.y} sheet={sheet} values={comp.values} table={t} c={tfPop.c} onClose={() => setTfPop(null)} onApply={(list) => setSlice(t.name, tfPop.c, list)} onSort={(dir) => sortTable(t, tfPop.c, dir)} onAddSlicer={() => updTable(t.name, (x) => ({ ...x, slicers: [...new Set([...(x.slicers || []), tfPop.c])] }))} /> : null; })() : null}
+      {modal && modal.type === "names" ? <NameManagerModal wb={wb} sid={sheet.id} engine={engine} onClose={() => setModal(null)} onSave={saveName} onDelete={(n) => { commit((w) => { const names = { ...w.names }; delete names[n]; return { ...w, names }; }); toast(n + " deleted. Formulas using it show #NAME?.", "warn"); }} /> : null}
+      {modal && modal.type === "forecast" ? <ForecastModal sheet={sheet} values={values} defaults={modal.defaults} onCreate={createForecast} onClose={() => setModal(null)} /> : null}
+      {modal && modal.type === "solver" ? <SolverModal wb={wb} sid={sheet.id} defaults={modal.defaults} onApply={applySolver} onSaveScenario={(res) => saveScenario({ id: uid(), name: "Solver " + new Date().toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit" }), cells: res.spec.vars.map((v, i) => ({ sid: v.sid, addr: A(v.r, v.c), v: String(+res.x[i].toPrecision(10)) })) })} onClose={() => setModal(null)} /> : null}
+      {modal && modal.type === "datatable" ? <DataTableModal defaults={modal.defaults} onInsert={(f) => { writeRaw(sheet.id, sel.ar, sel.ac, f); toast("Data table inserted at " + activeAddr + ". It spills down and across."); }} onClose={() => setModal(null)} /> : null}
+      {modal && modal.type === "scenarios" ? <ScenarioModal wb={wb} sid={sheet.id} engine={engine} onSave={saveScenario} onApply={applyScenario} onDelete={(id) => commit((w) => ({ ...w, scenarios: (w.scenarios || []).filter((x) => x.id !== id) }))} onSummary={scenarioSummary} onClose={() => setModal(null)} /> : null}
+      {modal && modal.type === "transform" ? <TransformModal wb={wb} engine={engine} sid={sheet.id} initial={modal.refresh ? sheet.query : null} onLoad={loadTransform} onClose={() => setModal(null)} /> : null}
+      {modal && modal.type === "python" ? <PythonModal initial={modal.initial} status={pyStatus} onInsert={(f) => { writeRaw(sheet.id, sel.ar, sel.ac, f); toast(PY.status === "ready" ? "Running Python…" : "Starting Python. The first run downloads about 50 MB, so give it a moment."); }} onClose={() => setModal(null)} /> : null}
       {modal && modal.type === "split" ? <SplitModal sample={modal.sample} onClose={() => setModal(null)} onApply={doSplit} /> : null}
       {modal && modal.type === "whatsapp" ? <WhatsAppModal text={modal.text} onClose={() => setModal(null)} onCopy={() => { copyText(modal.text).then((ok) => toast(ok ? "Copied. Paste it into WhatsApp." : "Copy was blocked. Select the text on the right and copy it.", ok ? undefined : "warn")); }} /> : null}
       {modal && modal.type === "confirm" ? <ConfirmModal title={modal.title} body={modal.body} confirm={modal.confirm} danger={modal.danger} onConfirm={modal.run} onClose={() => setModal(null)} /> : null}

@@ -9,3 +9,7 @@ Spreadsheet app for Hospitality Minds, built as one React file.
 Setup: `npm install` inside `hm-sheets/`, then `./build.sh`.
 
 Team test: run ./build.sh, copy test/team-test.html into build/, serve build/ over HTTP (python3 -m http.server), open team-test.html. It loads three users (two editors, one viewer) against an in-memory shared store.
+
+Python in cells: run `tools/prepare-pyodide.sh` to build `pyodide-dist/` (about 62 MB, not committed). Publish its files under `pyodide/` next to the page. Artifacts don't serve .zip/.whl, so those are base64 text parts that the page decodes (see `PY.b64` in `src/067-excel.jsx`, which must match `pyodide-dist/manifest.json`).
+
+Locked ranges need these access rules on the artifact's `db` capability: `pcells` and `protect` writable by `admin` only.

@@ -46,6 +46,11 @@ function structuralChange(wb, sid, axis, at, count) {
     if (filter && axis === "col") { const nc = moveIdx(filter.c); filter = nc === null ? null : { ...filter, c: nc }; }
     return {
       ...sh, cells, filter, validation: remap(sh.validation), sliders: remap(sh.sliders), notes: remap(sh.notes),
+      tables: (sh.tables || []).map((t) => ({ ...t, range: adjRange(t.range), slicers: axis === "col" ? (t.slicers || []).map(moveIdx).filter((n) => n !== null) : t.slicers })).filter((t) => t.range),
+      merges: (sh.merges || []).map(adjRange).filter(Boolean),
+      hiddenRows: axis === "row" ? (sh.hiddenRows || []).map(moveIdx).filter((n) => n !== null) : sh.hiddenRows,
+      hiddenCols: axis === "col" ? (sh.hiddenCols || []).map(moveIdx).filter((n) => n !== null) : sh.hiddenCols,
+      groups: axis === "row" ? (sh.groups || []).map((g) => { const a = adjRange(A(g.r1, 0) + ":" + A(g.r2, 0)); const p = a && parseRangeA1(a); return p ? { ...g, r1: p.r1, r2: p.r2 } : null; }).filter(Boolean) : sh.groups,
       views: axis === "col" ? (sh.views || []).map((v) => { const o = { ...v }; for (const k of ["title", "groupBy", "date", "start", "end", "colorBy"]) if (typeof o[k] === "number" && o[k] >= 0) { const n = moveIdx(o[k]); o[k] = n === null ? -1 : n; } o.fields = (o.fields || []).map(moveIdx).filter((n) => n !== null); return o; }) : sh.views,
       automations: axis === "col" ? (sh.automations || []).map((a) => ({ ...a, when: { ...a.when, c: moveIdx(a.when.c) ?? -1 }, then: a.then.map((t) => (t.c === undefined ? t : { ...t, c: moveIdx(t.c) ?? -1 })) })) : sh.automations,
       cf: (sh.cf || []).map((r) => ({ ...r, range: adjRange(r.range) })).filter((r) => r.range),
