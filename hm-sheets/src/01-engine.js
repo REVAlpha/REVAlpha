@@ -6,10 +6,19 @@
  * ===================================================================== */
 
 /* ---------- addresses ---------- */
-const colName = (c) => { let s = ""; let n = c + 1; while (n > 0) { const m = (n - 1) % 26; s = String.fromCharCode(65 + m) + s; n = Math.floor((n - 1) / 26); } return s; };
+const COLNAME_CACHE = [];
+const colName = (c) => { if (c < 2000 && COLNAME_CACHE[c]) return COLNAME_CACHE[c]; let s = ""; let n = c + 1; while (n > 0) { const m = (n - 1) % 26; s = String.fromCharCode(65 + m) + s; n = Math.floor((n - 1) / 26); } if (c < 2000) COLNAME_CACHE[c] = s; return s; };
 const colIndex = (s) => { let c = 0; for (const ch of s.toUpperCase()) c = c * 26 + (ch.charCodeAt(0) - 64); return c - 1; };
 const A = (r, c) => colName(c) + (r + 1);
-const parseA1 = (a) => { const m = /^\$?([A-Za-z]{1,3})\$?(\d+)$/.exec(String(a).trim()); if (!m) return null; return { r: +m[2] - 1, c: colIndex(m[1]) }; };
+const parseA1 = (a) => {
+  const s = typeof a === "string" ? a : String(a); let i = 0; const n = s.length; let c = 0, letters = 0, r = 0, digits = 0;
+  while (i < n && s.charCodeAt(i) === 32) i++; if (s.charCodeAt(i) === 36) i++;
+  for (; i < n; i++) { let ch = s.charCodeAt(i); if (ch >= 97 && ch <= 122) ch -= 32; if (ch >= 65 && ch <= 90) { c = c * 26 + (ch - 64); letters++; } else break; }
+  if (!letters || letters > 3) return null; if (s.charCodeAt(i) === 36) i++;
+  for (; i < n; i++) { const ch = s.charCodeAt(i); if (ch >= 48 && ch <= 57) { r = r * 10 + (ch - 48); digits++; } else break; }
+  while (i < n && s.charCodeAt(i) === 32) i++;
+  if (!digits || i !== n || r < 1) return null; return { r: r - 1, c: c - 1 };
+};
 const parseRangeA1 = (s) => {
   const t = String(s).trim(); const parts = t.split(":");
   const a = parseA1(parts[0]); if (!a) return null;
@@ -26,6 +35,7 @@ const ERR = (code, msg) => new FErr(code, msg);
 const isErr = (v) => v instanceof FErr;
 const isArr = (v) => Array.isArray(v) && Array.isArray(v[0]);
 const isSpark = (v) => v && typeof v === "object" && v.spark;
+const DATE_FN_RE = /^=\s*(TODAY|DATE|NOW|EOMONTH|EDATE|WORKDAY|DATEVALUE)\s*\(/i;
 const ERROR_CODES = ["#DIV/0!", "#REF!", "#VALUE!", "#NAME?", "#CIRCULAR!", "#SPILL!", "#N/A", "#NUM!", "#ERROR!"];
 
 const parseLiteral = (raw) => {
@@ -358,6 +368,35 @@ const EXCEL_EPOCH = Date.UTC(1899, 11, 30);
 const serialFromDate = (d) => Math.floor((Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()) - EXCEL_EPOCH) / 86400000);
 const dateFromSerial = (n) => new Date(EXCEL_EPOCH + Math.round(n) * 86400000);
 
+/* ---------- date parsing ---------- */
+const MON_IDX = { jan: 0, feb: 1, mar: 2, apr: 3, may: 4, jun: 5, jul: 6, aug: 7, sep: 8, sept: 8, oct: 9, nov: 10, dec: 11 };
+const utcSerial = (y, m, d) => Math.floor((Date.UTC(y, m, d) - EXCEL_EPOCH) / 86400000);
+function parseDateText(t) {
+  const s = String(t).trim(); let m;
+  if ((m = /^(\d{4})-(\d{1,2})-(\d{1,2})$/.exec(s))) return validYMD(+m[1], +m[2] - 1, +m[3]);
+  if ((m = /^(\d{1,2})[/.-](\d{1,2})[/.-](\d{4})$/.exec(s))) return validYMD(+m[3], +m[2] - 1, +m[1]);
+  if ((m = /^(\d{1,2})[\s-]([A-Za-z]{3,9})[\s,-]+(\d{2,4})$/.exec(s))) { const mi = MON_IDX[m[2].slice(0, m[2].toLowerCase() === "sept" ? 4 : 3).toLowerCase()]; if (mi !== undefined) return validYMD(+m[3] < 100 ? 2000 + +m[3] : +m[3], mi, +m[1]); }
+  if ((m = /^([A-Za-z]{3,9})\s+(\d{1,2}),?\s+(\d{4})$/.exec(s))) { const mi = MON_IDX[m[1].slice(0, 3).toLowerCase()]; if (mi !== undefined) return validYMD(+m[3], mi, +m[2]); }
+  return null;
+}
+function validYMD(y, m, d) { if (m < 0 || m > 11 || d < 1 || d > 31 || y < 1900 || y > 9999) return null; const dt = new Date(Date.UTC(y, m, d)); if (dt.getUTCMonth() !== m) return null; return utcSerial(y, m, d); }
+const toDate = (v) => { if (isErr(v)) return v; if (typeof v === "number") return Math.floor(v); if (typeof v === "string") { const d = parseDateText(v); if (d !== null) return d; const n = parseLiteral(v); if (typeof n === "number") return Math.floor(n); } if (v === null) return 0; return ERR("#VALUE!", "Not a date"); };
+const ymd = (serial) => { const d = dateFromSerial(serial); return { y: d.getUTCFullYear(), m: d.getUTCMonth(), d: d.getUTCDate(), w: d.getUTCDay() }; };
+const daysIn = (y, m) => new Date(Date.UTC(y, m + 1, 0)).getUTCDate();
+function textFormat(v, fmt) {
+  const f = String(fmt);
+  if (/[dmy]/i.test(f.replace(/"[^"]*"/g, "")) && !/[#0]/.test(f)) {
+    const ser = toDate(v); if (isErr(ser)) return ser; const t = ymd(ser);
+    const DN = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]; const MN = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+    return f.replace(/yyyy|yy|mmmm|mmm|mm|m|dddd|ddd|dd|d/gi, (tok) => { const k = tok.toLowerCase(); switch (k) { case "yyyy": return String(t.y); case "yy": return String(t.y).slice(-2); case "mmmm": return MN[t.m]; case "mmm": return MN[t.m].slice(0, 3); case "mm": return String(t.m + 1).padStart(2, "0"); case "m": return String(t.m + 1); case "dddd": return DN[t.w]; case "ddd": return DN[t.w].slice(0, 3); case "dd": return String(t.d).padStart(2, "0"); default: return String(t.d); } });
+  }
+  const n = toNum(v); if (isErr(n)) return n;
+  const pct = f.includes("%"); const x = pct ? n * 100 : n; const dm = /\.(0+)/.exec(f); const dec = dm ? dm[1].length : 0;
+  const pre = (/^[^#0.,]*/.exec(f) || [""])[0].replace(/"/g, ""); const post = (/[^#0.,%]*%?[^#0.,]*$/.exec(f) || [""])[0].replace(/"/g, "").replace("%", "");
+  let body; if (f.includes(",")) body = new Intl.NumberFormat(/#,##,##0/.test(f) ? "en-IN" : "en-US", { minimumFractionDigits: dec, maximumFractionDigits: dec }).format(Math.abs(x)); else body = Math.abs(x).toFixed(dec);
+  return (x < 0 ? "-" : "") + pre + body + (pct ? "%" : "") + post;
+}
+
 /* ---------- function library ---------- */
 const numsOf = (args) => {
   const out = [];
@@ -519,8 +558,60 @@ const FUNCS = {
   ISERROR: (args) => mapArr(args[0], (x) => isErr(x)),
   NA: () => ERR("#N/A"),
   SEQUENCE: (args) => { const r = toNum(args[0]); const c = args[1] == null ? 1 : toNum(args[1]); const st = args[2] == null ? 1 : toNum(args[2]); const sp = args[3] == null ? 1 : toNum(args[3]); const e = firstErr([r, c, st, sp]); if (e) return e; if (r < 1 || c < 1 || r * c > 10000) return ERR("#VALUE!"); const out = []; let k = st; for (let i = 0; i < r; i++) { const row = []; for (let j = 0; j < c; j++) { row.push(k); k += sp; } out.push(row); } return out; },
+  YEAR: (args) => mapArr(args[0], (x) => { const d = toDate(x); return isErr(d) ? d : ymd(d).y; }),
+  MONTH: (args) => mapArr(args[0], (x) => { const d = toDate(x); return isErr(d) ? d : ymd(d).m + 1; }),
+  DAY: (args) => mapArr(args[0], (x) => { const d = toDate(x); return isErr(d) ? d : ymd(d).d; }),
+  WEEKDAY: (args) => { const type = args[1] == null ? 1 : toNum(args[1]); return mapArr(args[0], (x) => { const d = toDate(x); if (isErr(d)) return d; const w = ymd(d).w; return type === 2 ? (w === 0 ? 7 : w) : type === 3 ? (w + 6) % 7 : w + 1; }); },
+  WEEKNUM: (args) => { const d = toDate(args[0]); if (isErr(d)) return d; const t = ymd(d); const jan1 = utcSerial(t.y, 0, 1); const off = ymd(jan1).w; const startMon = args[1] != null && toNum(args[1]) === 2; return Math.floor((d - jan1 + (startMon ? (off + 6) % 7 : off)) / 7) + 1; },
+  EOMONTH: (args) => { const d = toDate(args[0]); const k = toNum(args[1] ?? 0); if (isErr(d)) return d; if (isErr(k)) return k; const t = ymd(d); return utcSerial(t.y, t.m + Math.trunc(k) + 1, 0); },
+  EDATE: (args) => { const d = toDate(args[0]); const k = toNum(args[1] ?? 0); if (isErr(d)) return d; if (isErr(k)) return k; const t = ymd(d); const tm = t.m + Math.trunc(k); const ty = t.y + Math.floor(tm / 12); const mm = ((tm % 12) + 12) % 12; return utcSerial(ty, mm, Math.min(t.d, daysIn(ty, mm))); },
+  DAYS: (args) => { const a = toDate(args[0]), b = toDate(args[1]); return isErr(a) ? a : isErr(b) ? b : a - b; },
+  DATEVALUE: (args) => { const d = parseDateText(toStr(args[0])); return d === null ? ERR("#VALUE!", "Not a date") : d; },
+  DATEDIF: (args) => {
+    const a = toDate(args[0]), b = toDate(args[1]); if (isErr(a)) return a; if (isErr(b)) return b; if (b < a) return ERR("#NUM!", "Start is after end");
+    const u = toStr(args[2]).toUpperCase(); const x = ymd(a), y = ymd(b);
+    let months = (y.y - x.y) * 12 + (y.m - x.m); if (y.d < x.d) months--;
+    if (u === "Y") return Math.floor(months / 12); if (u === "M") return months; if (u === "D") return b - a;
+    if (u === "YM") return months % 12; if (u === "MD") return y.d >= x.d ? y.d - x.d : b - utcSerial(y.y, y.m - 1, x.d);
+    return ERR("#NUM!", "Unit must be Y, M, D, YM or MD");
+  },
+  NETWORKDAYS: (args) => {
+    let a = toDate(args[0]), b = toDate(args[1]); if (isErr(a)) return a; if (isErr(b)) return b;
+    const hol = new Set(args[2] != null ? flat(args[2]).map(toDate).filter((h) => typeof h === "number") : []);
+    const sign = b < a ? -1 : 1; if (b < a) [a, b] = [b, a]; if (b - a > 40000) return ERR("#NUM!");
+    let n = 0; for (let d = a; d <= b; d++) { const w = ymd(d).w; if (w !== 0 && w !== 6 && !hol.has(d)) n++; } return n * sign;
+  },
+  WORKDAY: (args) => {
+    let d = toDate(args[0]); let k = toNum(args[1]); if (isErr(d)) return d; if (isErr(k)) return k;
+    const hol = new Set(args[2] != null ? flat(args[2]).map(toDate).filter((h) => typeof h === "number") : []); const step = k < 0 ? -1 : 1; k = Math.abs(Math.trunc(k));
+    while (k > 0) { d += step; const w = ymd(d).w; if (w !== 0 && w !== 6 && !hol.has(d)) k--; } return d;
+  },
+  TEXT: (args) => mapArr(args[0], (x) => textFormat(x, toStr(args[1]))),
+  VALUE: scalar1((x) => { if (typeof x === "number") return x; const d = parseDateText(toStr(x)); if (d !== null) return d; const n = parseLiteral(toStr(x)); return typeof n === "number" ? n : ERR("#VALUE!"); }),
+  FIND: (args) => { const f = toStr(args[0]), w = toStr(args[1]); const st = args[2] == null ? 1 : toNum(args[2]); const i = w.indexOf(f, st - 1); return i < 0 ? ERR("#VALUE!", "Text not found") : i + 1; },
+  SEARCH: (args) => { const f = toStr(args[0]).toLowerCase(), w = toStr(args[1]).toLowerCase(); const st = args[2] == null ? 1 : toNum(args[2]); const i = w.indexOf(f, st - 1); return i < 0 ? ERR("#VALUE!", "Text not found") : i + 1; },
+  EXACT: (args) => toStr(args[0]) === toStr(args[1]),
+  REPT: (args) => { const n = toNum(args[1]); return isErr(n) ? n : toStr(args[0]).repeat(Math.max(0, Math.min(10000, Math.floor(n)))); },
+  MAXIFS: (args) => { const sr = as2D(args[0]); const pairs = criteriaPairs(args, 1); let best = null; for (let i = 0; i < sr.length; i++) for (let j = 0; j < sr[0].length; j++) if (matchesAll(pairs, i, j) && typeof sr[i][j] === "number" && (best === null || sr[i][j] > best)) best = sr[i][j]; return best ?? 0; },
+  MINIFS: (args) => { const sr = as2D(args[0]); const pairs = criteriaPairs(args, 1); let best = null; for (let i = 0; i < sr.length; i++) for (let j = 0; j < sr[0].length; j++) if (matchesAll(pairs, i, j) && typeof sr[i][j] === "number" && (best === null || sr[i][j] < best)) best = sr[i][j]; return best ?? 0; },
+  LARGE: (args) => { const n = numsOf([args[0]]); if (isErr(n)) return n; const k = toNum(args[1]); const s2 = [...n].sort((a, b) => b - a); return k >= 1 && k <= s2.length ? s2[k - 1] : ERR("#NUM!"); },
+  SMALL: (args) => { const n = numsOf([args[0]]); if (isErr(n)) return n; const k = toNum(args[1]); const s2 = [...n].sort((a, b) => a - b); return k >= 1 && k <= s2.length ? s2[k - 1] : ERR("#NUM!"); },
+  RANK: (args) => { const x = toNum(args[0]); if (isErr(x)) return x; const n = numsOf([args[1]]); if (isErr(n)) return n; const asc = args[2] != null && toNum(args[2]) !== 0; if (!n.includes(x)) return ERR("#N/A"); return n.filter((v) => (asc ? v < x : v > x)).length + 1; },
+  STDEV: withNums((n) => { if (n.length < 2) return ERR("#DIV/0!"); const m = n.reduce((a, b) => a + b, 0) / n.length; return Math.sqrt(n.reduce((a, b) => a + (b - m) ** 2, 0) / (n.length - 1)); }),
+  "STDEV.P": withNums((n) => { if (!n.length) return ERR("#DIV/0!"); const m = n.reduce((a, b) => a + b, 0) / n.length; return Math.sqrt(n.reduce((a, b) => a + (b - m) ** 2, 0) / n.length); }),
+  CEILING: (args) => { const x = toNum(args[0]); const s2 = args[1] == null ? 1 : toNum(args[1]); if (isErr(x)) return x; if (isErr(s2)) return s2; return s2 === 0 ? 0 : Math.ceil(x / s2 - 1e-12) * s2; },
+  FLOOR: (args) => { const x = toNum(args[0]); const s2 = args[1] == null ? 1 : toNum(args[1]); if (isErr(x)) return x; if (isErr(s2)) return s2; if (s2 === 0) return ERR("#DIV/0!"); return Math.floor(x / s2 + 1e-12) * s2; },
+  HLOOKUP: (args) => {
+    const [needle, tbl, ri, approx] = args; const T = as2D(tbl); const row = toNum(ri); if (isErr(row)) return row;
+    if (row < 1 || row > T.length) return ERR("#REF!", "Row index outside table");
+    const isApprox = approx === undefined || approx === null ? true : toBool(approx); const head = T[0];
+    if (!isApprox) { const j = head.findIndex((v) => v !== null && cmp(v, needle) === 0); return j < 0 ? ERR("#N/A") : T[row - 1][j]; }
+    let best = -1; for (let j = 0; j < head.length; j++) { if (head[j] === null) continue; if (cmp(head[j], needle) <= 0) best = j; else break; } return best < 0 ? ERR("#N/A") : T[row - 1][best];
+  },
+  CHOOSE: (args) => { const i = toNum(args[0]); if (isErr(i)) return i; return i >= 1 && i < args.length ? args[Math.floor(i)] : ERR("#VALUE!", "Index out of range"); },
   SPARKLINE: (args) => { const vals = flat(args[0]).map((v) => (typeof v === "number" ? v : null)).filter((v) => v !== null); const kind = args[1] == null ? "line" : toStr(args[1]).toLowerCase(); return { spark: vals, kind: kind === "bar" || kind === "column" ? "bar" : "line" }; },
 };
+FUNCS["RANK.EQ"] = FUNCS.RANK; FUNCS["STDEV.S"] = FUNCS.STDEV; FUNCS["CEILING.MATH"] = FUNCS.CEILING; FUNCS["FLOOR.MATH"] = FUNCS.FLOOR;
 const LAZY = new Set(["IF", "IFS", "IFERROR", "IFNA"]);
 const FUNC_DOCS = {
   SUM: "SUM(number1, [number2], …)", AVERAGE: "AVERAGE(number1, [number2], …)", MEDIAN: "MEDIAN(number1, …)", MIN: "MIN(number1, …)", MAX: "MAX(number1, …)",
@@ -534,11 +625,19 @@ const FUNC_DOCS = {
   TEXTSPLIT: "TEXTSPLIT(text, col_delimiter, [row_delimiter]) — spills", LEFT: "LEFT(text, [chars])", RIGHT: "RIGHT(text, [chars])", MID: "MID(text, start, chars)", LEN: "LEN(text)", TRIM: "TRIM(text)",
   UPPER: "UPPER(text)", LOWER: "LOWER(text)", PROPER: "PROPER(text)", SUBSTITUTE: "SUBSTITUTE(text, old, new)", PMT: "PMT(rate, nper, pv, [fv], [type])", TODAY: "TODAY()", NOW: "NOW()", DATE: "DATE(year, month, day)",
   ISBLANK: "ISBLANK(value)", ISNUMBER: "ISNUMBER(value)", ISTEXT: "ISTEXT(value)", ISERROR: "ISERROR(value)", NA: "NA()", SEQUENCE: "SEQUENCE(rows, [cols], [start], [step]) — spills",
+  YEAR: "YEAR(date)", MONTH: "MONTH(date)", DAY: "DAY(date)", WEEKDAY: "WEEKDAY(date, [type]) — 1=Sun…7=Sat", WEEKNUM: "WEEKNUM(date, [type])", EOMONTH: "EOMONTH(start, months) — last day of month", EDATE: "EDATE(start, months)",
+  DAYS: "DAYS(end, start)", DATEVALUE: "DATEVALUE(text)", DATEDIF: "DATEDIF(start, end, \"Y\"|\"M\"|\"D\"|\"YM\"|\"MD\")", NETWORKDAYS: "NETWORKDAYS(start, end, [holidays])", WORKDAY: "WORKDAY(start, days, [holidays])",
+  TEXT: "TEXT(value, format) — e.g. \"dd-mmm-yyyy\", \"#,##,##0\", \"0.0%\"", VALUE: "VALUE(text)", FIND: "FIND(find, within, [start]) — case-sensitive", SEARCH: "SEARCH(find, within, [start])", EXACT: "EXACT(text1, text2)", REPT: "REPT(text, times)",
+  MAXIFS: "MAXIFS(max_range, range1, criteria1, …)", MINIFS: "MINIFS(min_range, range1, criteria1, …)", LARGE: "LARGE(array, k)", SMALL: "SMALL(array, k)", RANK: "RANK(number, ref, [ascending])", "RANK.EQ": "RANK.EQ(number, ref, [ascending])",
+  STDEV: "STDEV(number1, …) — sample", "STDEV.S": "STDEV.S(number1, …)", "STDEV.P": "STDEV.P(number1, …) — population", CEILING: "CEILING(number, significance)", FLOOR: "FLOOR(number, significance)",
+  HLOOKUP: "HLOOKUP(lookup, table, row_index, [approximate])", CHOOSE: "CHOOSE(index, value1, value2, …)",
   SPARKLINE: "SPARKLINE(range, [\"line\"|\"bar\"]) — in-cell mini chart", PRODUCT: "PRODUCT(number1, …)", SUMPRODUCT: "SUMPRODUCT(array1, [array2], …)", COUNTBLANK: "COUNTBLANK(range)",
 };
 const FUNC_NAMES = Object.keys(FUNC_DOCS).sort();
 
 /* ---------- engine ---------- */
+const LIT_CACHE = new Map();
+const litValue = (raw) => { if (typeof raw !== "string") return parseLiteral(raw); let v = LIT_CACHE.get(raw); if (v === undefined) { v = parseLiteral(raw); if (LIT_CACHE.size > 300000) LIT_CACHE.clear(); LIT_CACHE.set(raw, v === undefined ? null : v); } return v; };
 const keyOf = (sid, r, c) => sid + "!" + r + "," + c;
 const SPILL_RE = /\b(UNIQUE|SORT|FILTER|TEXTSPLIT|SEQUENCE)\s*\(/i;
 
@@ -588,7 +687,7 @@ function createEngine(wb, overrides) {
     const k = keyOf(sh.id, r, c);
     if (memo.has(k)) return memo.get(k);
     const raw = rawOf(sh, r, c);
-    if (!isFormula(raw)) { const v = parseLiteral(raw); memo.set(k, v); return v; }
+    if (!isFormula(raw)) { const v = litValue(raw); memo.set(k, v); return v; }
     if (stack.has(k)) { cycles.add(k); return ERR("#CIRCULAR!", "Circular reference"); }
     stack.add(k);
     let v;
@@ -692,9 +791,19 @@ function createEngine(wb, overrides) {
     const an = new Map(); for (const [k, o] of anchors) if (k.startsWith(prefix)) { const [r, c] = k.slice(prefix.length).split(",").map(Number); an.set(A(r, c), o); }
     return { values, spill: sp, anchors: an };
   };
+  const lazyValues = (sid) => {
+    const sh = byId.get(sid); let full = null;
+    const materialize = () => { if (!full) full = computeSheet(sid).values; return full; };
+    return {
+      get(addr) { if (full) return full.get(addr); if (!sh) return undefined; const p = parseA1(addr); if (!p) return undefined; const raw = rawOf(sh, p.r, p.c); const v = getValue(sh, p.r, p.c); if ((raw === undefined || raw === "" || raw === null) && v === null) return undefined; return v; },
+      [Symbol.iterator]() { return materialize()[Symbol.iterator](); },
+      entries() { return materialize().entries(); }, keys() { return materialize().keys(); },
+      get size() { return materialize().size; },
+    };
+  };
   const evalExpr = (node, sid) => { try { return evalNode(node, { sid }); } catch (e) { return isErr(e) ? e : ERR("#VALUE!"); } };
   const evalFormulaText = (text, sid) => { const body = text[0] === "=" ? text.slice(1) : text; const ast = parseCached(body); if (ast.type === "perr") return ast.err; const v = evalExpr(ast, sid); return v; };
-  return { sheetValue, cellResult, computeSheet, evalExpr, evalFormulaText, cycles, sheetFor };
+  return { sheetValue, cellResult, computeSheet, lazyValues, evalExpr, evalFormulaText, cycles, sheetFor };
 }
 
 /* ---------- dependency graph ---------- */
@@ -842,10 +951,12 @@ function goalSeek(wb, targetSid, targetAddr, target, inputSid, inputAddr) {
 
 /* ---------- workbook helpers ---------- */
 const uid = () => Math.random().toString(36).slice(2, 9);
+const UR_CACHE = new WeakMap();
 function usedRange(sheet) {
+  const hit = UR_CACHE.get(sheet.cells); if (hit !== undefined) return hit;
   let r2 = -1, c2 = -1;
   for (const addr of Object.keys(sheet.cells)) { const c = sheet.cells[addr]; if (c.v === undefined || c.v === null || c.v === "") continue; const p = parseA1(addr); if (p.r > r2) r2 = p.r; if (p.c > c2) c2 = p.c; }
-  return r2 < 0 ? null : { r1: 0, c1: 0, r2, c2 };
+  const out = r2 < 0 ? null : { r1: 0, c1: 0, r2, c2 }; UR_CACHE.set(sheet.cells, out); return out;
 }
 function parseTSV(text) {
   const delim = text.indexOf("\t") >= 0 ? "\t" : ",";

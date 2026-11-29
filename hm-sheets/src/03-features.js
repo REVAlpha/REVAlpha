@@ -32,6 +32,7 @@ const ACTIONS = [
   { id: "fmt:inr", group: "Format", label: "₹ Indian format (12,34,567)", kw: ["rupee", "inr", "indian currency"], hi: ["rupee", "rupaye", "paisa", "lakh", "crore", "rupay", "रुपये", "पैसा", "लाख", "करोड़"] },
   { id: "fmt:lakh", group: "Format", label: "₹ Lakh / Crore short (₹1.23 Cr)", kw: ["lakh crore short", "compact rupee"], hi: ["lakh mein dikhao", "crore mein dikhao"] },
   { id: "fmt:usd", group: "Format", label: "$ US Dollar format", kw: ["dollar", "usd"], hi: ["dollar mein"] },
+  { id: "fmt:date", group: "Format", label: "Date format (29-Nov-2026)", kw: ["date", "date format", "calendar"], hi: ["tareekh", "taarikh", "din", "तारीख", "दिनांक"] },
   { id: "fmt:pct", group: "Format", label: "% Percent format", kw: ["percent", "percentage"], hi: ["pratishat", "pratishat mein", "टक्का", "प्रतिशत"] },
   { id: "fmt:bold", group: "Format", label: "Bold", kw: ["bold", "strong"], hi: ["mota karo", "gaadha"] },
   { id: "type:checkbox", group: "Format", label: "Smart type: Checkbox", kw: ["checkbox", "tick box"], hi: ["tick lagao", "sahi galat"] },
@@ -465,6 +466,20 @@ function toExcelFormula(raw) {
   for (const t of toks) if (t.t === "func" && XL_PREFIX[t.v]) { out += body.slice(last, t.s) + XL_PREFIX[t.v]; last = t.e; }
   return out + body.slice(last);
 }
+const XL_TEXT = { muted: "64748B", red: "E11D48", green: "047857", amber: "B45309", blue: "0369A1", purple: "6D28D9", slate: "0F172A" };
+const XL_FILL = { head: "F1F5F9", total: "FFFBEB", input: "F0F9FF", gold: "FEF3C7", green: "ECFDF5", red: "FFF1F2", blue: "E0F2FE", slate: "E2E8F0" };
+const XL_STATUS = (t) => { const s = String(t || "").toLowerCase(); if (/active|live|done|good|on track|paid|confirmed|open|yes|complete|won/.test(s)) return ["D1FAE5", "065F46"]; if (/review|pending|watch|hold|progress|draft|soon|risk/.test(s)) return ["FEF3C7", "92400E"]; if (/paused|closed|blocked|late|overdue|cancel|lost|no|fail|stop/.test(s)) return ["FFE4E6", "9F1239"]; return ["E2E8F0", "334155"]; };
+function xlStyle(st, val) {
+  const font = { name: "Calibri", sz: st.size === "lg" ? 14 : 11 }; if (st.b) font.bold = true; if (st.i) font.italic = true; if (st.c && XL_TEXT[st.c]) font.color = { rgb: XL_TEXT[st.c] };
+  const out = { font };
+  if (st.bg && XL_FILL[st.bg]) out.fill = { patternType: "solid", fgColor: { rgb: XL_FILL[st.bg] } };
+  if (st.type === "status" && val) { const [bg, fg] = XL_STATUS(val); out.fill = { patternType: "solid", fgColor: { rgb: bg } }; font.color = { rgb: fg }; font.bold = true; }
+  const al = { vertical: "center" }; if (st.al === "c" || st.type === "checkbox" || st.type === "status") al.horizontal = "center"; else if (st.al === "r") al.horizontal = "right"; else if (st.al === "l") al.horizontal = "left"; out.alignment = al;
+  if (st.bg === "head") out.border = { bottom: { style: "thin", color: { rgb: "94A3B8" } } };
+  if (st.bg === "total") out.border = { top: { style: "thin", color: { rgb: "D97706" } } };
+  const nf = st.type === "progress" ? "0%" : st.fmt && XL_FMT[st.fmt]; if (nf) out.numFmt = nf;
+  return out;
+}
 function buildXlsx(wb, engineFor) {
   const book = XLSX.utils.book_new();
   for (const sh of wb.sheets) {
@@ -486,6 +501,7 @@ function buildXlsx(wb, engineFor) {
         if (typeof lit === "number") { o.t = "n"; o.v = lit; } else if (typeof lit === "boolean") { o.t = "b"; o.v = lit; } else { o.t = "s"; o.v = String(cell.v); }
       }
       if (st.fmt && XL_FMT[st.fmt]) o.z = XL_FMT[st.fmt];
+      o.s = xlStyle(st, values.get(addr));
       ws[addr] = o;
     }
     for (const [addr, v] of values) {
@@ -493,6 +509,8 @@ function buildXlsx(wb, engineFor) {
       if (v === null || v === "" || v === undefined || isSpark(v)) continue;
       ws[addr] = typeof v === "number" ? { t: "n", v } : typeof v === "boolean" ? { t: "b", v } : isErr(v) ? { t: "s", v: v.err } : { t: "s", v: String(v) };
     }
+    for (const [addr, n] of Object.entries(sh.notes || {})) { const p = parseA1(addr); if (!p || !n || !n.t) continue; if (!ws[addr]) ws[addr] = { t: "z" }; ws[addr].c = [{ a: "HM Sheets", t: n.t }]; ws[addr].c.hidden = true; maxR = Math.max(maxR, p.r); maxC = Math.max(maxC, p.c); }
+    ws["!rows"] = Array.from({ length: maxR + 1 }, (_, r) => (sh.rowH[r] ? { hpx: sh.rowH[r] } : null)).map((x) => x || {});
     ws["!ref"] = "A1:" + A(Math.max(0, maxR), Math.max(0, maxC));
     ws["!cols"] = Array.from({ length: maxC + 1 }, (_, c) => ({ wpx: sh.colW[c] || 96 }));
     if (sh.freezeRow || sh.freezeCol) ws["!freeze"] = { xSplit: sh.freezeCol ? 1 : 0, ySplit: sh.freezeRow ? 1 : 0 };
@@ -503,21 +521,31 @@ function buildXlsx(wb, engineFor) {
 }
 function sheetFromXlsx(ws, name) {
   const sh = makeBlankSheet(name); const ref = ws["!ref"]; if (!ref) return sh;
+  if (ws["!cols"]) ws["!cols"].forEach((col, c) => { if (col && (col.wpx || col.wch)) sh.colW[c] = Math.round(col.wpx || col.wch * 7.5); });
   const g = XLSX.utils.decode_range(ref);
-  for (let r = g.s.r; r <= Math.min(g.e.r, 4999); r++) for (let c = g.s.c; c <= Math.min(g.e.c, 199); c++) {
+  for (let r = g.s.r; r <= Math.min(g.e.r, 49999); r++) for (let c = g.s.c; c <= Math.min(g.e.c, 199); c++) {
     const cell = ws[XLSX.utils.encode_cell({ r, c })]; if (!cell) continue;
     let v; if (cell.f) v = "=" + String(cell.f).replace(/_xlfn\._xlws\.|_xlfn\./g, ""); else if (cell.t === "b") v = cell.v ? "TRUE" : "FALSE"; else if (cell.t === "n") v = String(cell.v); else if (cell.t === "d") v = String(cell.w || cell.v); else v = cell.v === undefined ? "" : String(cell.v);
     if (v === "") continue;
-    const s = {}; if (cell.z && /%/.test(cell.z)) s.fmt = "pct"; else if (cell.z && /₹/.test(cell.z)) s.fmt = "inr"; else if (cell.z && /\$/.test(cell.z)) s.fmt = "usd";
+    const s = {}; const z = cell.z || (cell.s && cell.s.numFmt) || "";
+    if (/%/.test(z)) s.fmt = "pct"; else if (/₹/.test(z)) s.fmt = "inr"; else if (/\$/.test(z)) s.fmt = "usd"; else if (/d+[-/ ]m+|m+[-/ ]d+|yy/i.test(z) && cell.t === "n") s.fmt = "date";
+    const cs = cell.s || {}; if (cs.font && cs.font.bold) s.b = 1; if (cs.font && cs.font.italic) s.i = 1;
+    if (cs.alignment && cs.alignment.horizontal) { const h = cs.alignment.horizontal; if (h === "center") s.al = "c"; else if (h === "right") s.al = "r"; else if (h === "left") s.al = "l"; }
+    const fillObj = cs.fill || (cs.patternType ? cs : null); const fg = fillObj && fillObj.fgColor && fillObj.fgColor.rgb; if (fg) { const hit = Object.entries(XL_FILL).find(([, hex]) => hex.toUpperCase() === String(fg).slice(-6).toUpperCase()); if (hit) s.bg = hit[0]; }
+    if (cell.c && cell.c.length) sh.notes[A(r, c)] = { t: cell.c.map((x) => x.t).join("\n"), ts: Date.now() };
     sh.cells[A(r, c)] = Object.keys(s).length ? { v, s } : { v };
   }
-  sh.rows = Math.max(100, g.e.r + 20); sh.cols = Math.max(26, g.e.c + 3);
+  sh.rows = Math.max(1000, g.e.r + 50); sh.cols = Math.max(26, g.e.c + 3);
   return sh;
 }
 function sheetFromRows(rows, name) {
   const sh = makeBlankSheet(name);
-  rows.slice(0, 5000).forEach((row, r) => row.slice(0, 200).forEach((v, c) => { if (v !== "" && v !== null && v !== undefined) sh.cells[A(r, c)] = r === 0 ? { v: String(v), s: { b: 1, bg: "head" } } : { v: String(v) }; }));
-  sh.rows = Math.max(100, rows.length + 20); sh.cols = Math.max(26, Math.max(0, ...rows.map((r) => r.length)) + 3); sh.freezeRow = true;
+  rows.slice(0, 50000).forEach((row, r) => row.slice(0, 200).forEach((v, c) => {
+    if (v === "" || v === null || v === undefined) return;
+    if (r === 0) { sh.cells[A(r, c)] = { v: String(v), s: { b: 1, bg: "head" } }; return; }
+    const n = normalizeTyped(String(v), null); sh.cells[A(r, c)] = n.s && Object.keys(n.s).length ? { v: n.v, s: n.s } : { v: n.v };
+  }));
+  sh.rows = Math.max(1000, rows.length + 50); sh.cols = Math.max(26, Math.max(0, ...rows.map((r) => r.length)) + 3); sh.freezeRow = true;
   return sh;
 }
 function sheetToCSV(sheet, values, delim) {

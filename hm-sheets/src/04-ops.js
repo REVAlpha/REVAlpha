@@ -22,6 +22,7 @@ function normalizeTyped(text, style) {
   if (/^-?\$\s?[\d,]*\.?\d+$/.test(t)) { const n = parseLiteral(t.replace("$", "")); if (typeof n === "number") { if (!s.fmt) s.fmt = "usd"; return { v: String(n), s }; } }
   if (/^-?[\d,]*\.?\d+\s?%$/.test(t)) { const n = parseLiteral(t); if (typeof n === "number") { if (!s.fmt) s.fmt = "pct"; return { v: String(+n.toPrecision(12)), s }; } }
   if (/^-?\d{1,3}(,\d{2,3})+(\.\d+)?$/.test(t)) { const n = parseLiteral(t); if (typeof n === "number") return { v: String(n), s }; }
+  if (/^(\d{4}-\d{1,2}-\d{1,2}|\d{1,2}[/.-]\d{1,2}[/.-]\d{4}|\d{1,2}[\s-][A-Za-z]{3,9}[\s,-]+\d{2,4}|[A-Za-z]{3,9}\s+\d{1,2},?\s+\d{4})$/.test(t)) { const d = parseDateText(t); if (d !== null) { if (!s.fmt) s.fmt = "date"; return { v: String(d), s }; } }
   return { v: text, s };
 }
 
@@ -44,7 +45,7 @@ function structuralChange(wb, sid, axis, at, count) {
     let filter = sh.filter;
     if (filter && axis === "col") { const nc = moveIdx(filter.c); filter = nc === null ? null : { ...filter, c: nc }; }
     return {
-      ...sh, cells, filter, validation: remap(sh.validation), sliders: remap(sh.sliders),
+      ...sh, cells, filter, validation: remap(sh.validation), sliders: remap(sh.sliders), notes: remap(sh.notes),
       cf: (sh.cf || []).map((r) => ({ ...r, range: adjRange(r.range) })).filter((r) => r.range),
       charts: (sh.charts || []).map((ch) => ({ ...ch, range: adjRange(ch.range) })).filter((ch) => ch.range),
       rows: axis === "row" ? Math.max(10, sh.rows + count) : sh.rows, cols: axis === "col" ? Math.max(5, sh.cols + count) : sh.cols,
@@ -66,14 +67,14 @@ function dataBlock(sheet, values, sel) {
   return { r1: 1, r2, c1: 0, c2: ur.c2 };
 }
 function reorderRows(sheet, block, order) {
-  const cells = { ...sheet.cells }; const validation = { ...sheet.validation }; const sliders = { ...sheet.sliders };
-  const saved = order.map((src) => { const row = []; for (let c = block.c1; c <= block.c2; c++) { const a = A(src, c); row.push({ cell: sheet.cells[a], val: sheet.validation[a], sl: sheet.sliders[a] }); } return { src, row }; });
-  for (let r = block.r1; r <= block.r2; r++) for (let c = block.c1; c <= block.c2; c++) { const a = A(r, c); delete cells[a]; delete validation[a]; delete sliders[a]; }
+  const cells = { ...sheet.cells }; const validation = { ...sheet.validation }; const sliders = { ...sheet.sliders }; const notes = { ...(sheet.notes || {}) };
+  const saved = order.map((src) => { const row = []; for (let c = block.c1; c <= block.c2; c++) { const a = A(src, c); row.push({ cell: sheet.cells[a], val: sheet.validation[a], sl: sheet.sliders[a], nt: (sheet.notes || {})[a] }); } return { src, row }; });
+  for (let r = block.r1; r <= block.r2; r++) for (let c = block.c1; c <= block.c2; c++) { const a = A(r, c); delete cells[a]; delete validation[a]; delete sliders[a]; delete notes[a]; }
   saved.forEach(({ src, row }, i) => {
     const dest = block.r1 + i;
-    row.forEach((o, j) => { const a = A(dest, block.c1 + j); if (o.cell) cells[a] = isFormula(o.cell.v) ? { ...o.cell, v: shiftFormula(o.cell.v, dest - src, 0) } : o.cell; if (o.val) validation[a] = o.val; if (o.sl) sliders[a] = o.sl; });
+    row.forEach((o, j) => { const a = A(dest, block.c1 + j); if (o.cell) cells[a] = isFormula(o.cell.v) ? { ...o.cell, v: shiftFormula(o.cell.v, dest - src, 0) } : o.cell; if (o.val) validation[a] = o.val; if (o.sl) sliders[a] = o.sl; if (o.nt) notes[a] = o.nt; });
   });
-  return { ...sheet, cells, validation, sliders };
+  return { ...sheet, cells, validation, sliders, notes };
 }
 function sortSheet(sheet, values, block, keyCol, dir) {
   const rows = []; for (let r = block.r1; r <= block.r2; r++) rows.push(r);

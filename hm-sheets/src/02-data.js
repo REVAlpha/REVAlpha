@@ -88,21 +88,21 @@ function makeStarterWorkbook() {
   setCell(ms, "A33", "Active properties, A to Z", H);
   setCell(ms, "A34", `=SORT(FILTER(${PT}B2:B11,${PT}L2:L11="Active"))`);
 
-  const s1 = { id: "s_portfolio", name: "Portfolio Tracker", cells: p, colW: { 0: 104, 1: 210, 2: 92, 3: 66, 4: 96, 5: 96, 6: 104, 7: 100, 8: 96, 9: 136, 10: 136, 11: 104, 12: 120, 13: 132 }, rowH: {}, rows: 100, cols: 26, freezeRow: true, freezeCol: true,
+  const s1 = { id: "s_portfolio", name: "Portfolio Tracker", cells: p, colW: { 0: 104, 1: 210, 2: 92, 3: 66, 4: 96, 5: 96, 6: 104, 7: 100, 8: 96, 9: 136, 10: 136, 11: 104, 12: 120, 13: 132 }, rowH: {}, rows: 1000, cols: 26, freezeRow: true, freezeCol: true, notes: { L5: { t: "Rate parity issue on two OTAs. Review before Dec pricing.", ts: 0 } },
     cf: [{ id: "cf1", range: "E2:E11", type: "heat", color: "emerald" }, { id: "cf2", range: "I2:I11", type: "gt", value: "0.6", color: "rose" }, { id: "cf3", range: "K2:K11", type: "bar", color: "amber" }],
     validation: Object.fromEntries(Array.from({ length: 10 }, (_, i) => ["L" + (i + 2), ["Active", "Review", "Paused"]])), sliders: {}, filter: null,
     charts: [{ id: "ch1", type: "bar", range: "B1:K11", title: "Net Revenue by Property", show: ["Net Revenue (₹)"] }] };
-  const s2 = { id: "s_summary", name: "Management Summary", cells: ms, colW: { 0: 230, 1: 170, 2: 110, 3: 90, 4: 100, 5: 150 }, rowH: { 0: 34 }, rows: 100, cols: 26, freezeRow: false, freezeCol: false,
+  const s2 = { id: "s_summary", name: "Management Summary", cells: ms, colW: { 0: 230, 1: 170, 2: 110, 3: 90, 4: 100, 5: 150 }, rowH: { 0: 34 }, rows: 1000, cols: 26, freezeRow: false, freezeCol: false, notes: { B5: { t: "Drag this slider to test occupancy scenarios. Goal Seek can solve it for a revenue target.", ts: 0 } },
     cf: [], validation: { B28: rows.map((r) => r[0]) }, sliders: { B5: { min: 0.5, max: 0.95, step: 0.01 } }, filter: null,
     charts: [{ id: "ch2", type: "donut", range: "A20:B25", title: "Net Revenue by City", show: null }] };
   return {
     version: 2, title: "HM Portfolio Workbook — Nov 2026", sheets: [s1, s2], activeSheet: s1.id,
     names: { OTACommission: { sheet: s2.id, ref: "B4" }, TargetOcc: { sheet: s2.id, ref: "B5" }, DaysInMonth: { sheet: s2.id, ref: "B6" } },
-    snapshots: [],
+    snapshots: [], log: [],
   };
 }
-function makeBlankSheet(name) { return { id: "s_" + uid(), name, cells: {}, colW: {}, rowH: {}, rows: 100, cols: 26, freezeRow: false, freezeCol: false, cf: [], validation: {}, sliders: {}, filter: null, charts: [] }; }
-function makeBlankWorkbook() { const s = makeBlankSheet("Sheet1"); return { version: 2, title: "Untitled Workbook", sheets: [s], activeSheet: s.id, names: {}, snapshots: [] }; }
+function makeBlankSheet(name) { return { id: "s_" + uid(), name, cells: {}, notes: {}, colW: {}, rowH: {}, rows: 1000, cols: 26, freezeRow: false, freezeCol: false, cf: [], validation: {}, sliders: {}, filter: null, charts: [] }; }
+function makeBlankWorkbook() { const s = makeBlankSheet("Sheet1"); return { version: 2, title: "Untitled Workbook", sheets: [s], activeSheet: s.id, names: {}, snapshots: [], log: [] }; }
 
 const LS = {
   get(k, d) { try { const v = window.localStorage.getItem(k); return v === null ? d : JSON.parse(v); } catch (e) { return d; } },
@@ -111,8 +111,8 @@ const LS = {
 };
 function validWorkbook(w) { return w && Array.isArray(w.sheets) && w.sheets.length && w.sheets.every((s) => s && s.id && s.name && s.cells && typeof s.cells === "object"); }
 function normalizeWorkbook(w) {
-  const out = { version: 2, title: w.title || "Untitled Workbook", names: w.names || {}, snapshots: Array.isArray(w.snapshots) ? w.snapshots : [], activeSheet: w.activeSheet };
-  out.sheets = w.sheets.map((s) => ({ colW: {}, rowH: {}, rows: 100, cols: 26, freezeRow: false, freezeCol: false, cf: [], validation: {}, sliders: {}, filter: null, charts: [], ...s }));
+  const out = { version: 2, title: w.title || "Untitled Workbook", names: w.names || {}, snapshots: Array.isArray(w.snapshots) ? w.snapshots : [], log: Array.isArray(w.log) ? w.log.slice(-500) : [], activeSheet: w.activeSheet };
+  out.sheets = w.sheets.map((s) => { const o = { colW: {}, rowH: {}, rows: 1000, cols: 26, freezeRow: false, freezeCol: false, cf: [], validation: {}, sliders: {}, notes: {}, filter: null, charts: [], ...s }; o.rows = Math.max(o.rows || 0, 1000); if (!o.notes) o.notes = {}; return o; });
   if (!out.sheets.find((s) => s.id === out.activeSheet)) out.activeSheet = out.sheets[0].id;
   return out;
 }

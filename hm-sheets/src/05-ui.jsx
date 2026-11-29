@@ -87,7 +87,7 @@ function Sparkline({ data, kind, w = 110, h = 18, color = "#c39a3e" }) {
 
 /* ---------- grid cell ---------- */
 const Cell = memo(function Cell(p) {
-  const { r, c, text, al, b, i, tc, fill, big, type, num, bool, spark, sparkKind, cfBg, cfBar, cfBarColor, selMask, active, hlColor, hlMask, xr, diff, tip, dd, handle, editor, stickyTop, stickyLeft, z, err, slider, api, w } = p;
+  const { r, c, text, al, b, i, tc, fill, big, type, num, bool, spark, sparkKind, cfBg, cfBar, cfBarColor, selMask, active, hlColor, hlMask, xr, diff, tip, dd, handle, editor, stickyTop, stickyLeft, z, err, slider, api, w, note } = p;
   const shadows = [];
   if (hlColor) { if (hlMask & 2) shadows.push(`inset 0 2px 0 ${hlColor}`); if (hlMask & 4) shadows.push(`inset -2px 0 0 ${hlColor}`); if (hlMask & 8) shadows.push(`inset 0 -2px 0 ${hlColor}`); if (hlMask & 16) shadows.push(`inset 2px 0 0 ${hlColor}`); }
   if (selMask && !active) { const sc = "#c39a3e"; if (selMask & 2) shadows.push(`inset 0 2px 0 ${sc}`); if (selMask & 4) shadows.push(`inset -2px 0 0 ${sc}`); if (selMask & 8) shadows.push(`inset 0 -2px 0 ${sc}`); if (selMask & 16) shadows.push(`inset 2px 0 0 ${sc}`); }
@@ -122,13 +122,14 @@ const Cell = memo(function Cell(p) {
       className={"relative border-b border-r border-slate-200 dark:border-slate-700/80 px-1.5 text-[13px] leading-none whitespace-nowrap overflow-hidden select-none " + fillCls + " " + (tc && TEXT_COLORS[tc] ? TEXT_COLORS[tc] : "text-slate-800 dark:text-slate-100") + (b ? " font-semibold" : "") + (i ? " italic" : "") + (big ? " text-[16px] font-display font-bold" : "")}>
       {cfBar ? <span className="pointer-events-none absolute inset-y-[4px] left-0 rounded-r-sm" style={{ width: (cfBar * 100).toFixed(1) + "%", background: cfBarColor }} /> : null}
       <span className={"relative flex h-full items-center gap-1 " + align}>{content}{dd && !editor ? <span data-act="dd" className="ml-auto shrink-0 cursor-pointer rounded p-[1px] text-slate-400 hover:bg-slate-200 hover:text-slate-700 dark:hover:bg-slate-700"><ChevronDown size={12} /></span> : null}</span>
+      {note ? <span aria-hidden="true" className="pointer-events-none absolute right-0 top-0 h-0 w-0 border-l-[7px] border-t-[7px] border-l-transparent border-t-amber-500" /> : null}
       {handle ? <span data-act="fill" title="Drag to fill" className="absolute bottom-[-1px] right-[-1px] z-10 h-[8px] w-[8px] cursor-crosshair border border-white bg-amber-600 dark:border-slate-900" /> : null}
     </td>
   );
 });
 
 /* ---------- grid ---------- */
-const Grid = memo(function Grid({ sheet, comp, sel, editing, editor, hlMap, xrMap, cfMap, diffMap, hidden, api, gridRef, scrollRef, onKeyDown, fillPreview, dark }) {
+const Grid = memo(function Grid({ sheet, comp, sel, editing, editor, hlMap, xrMap, cfMap, diffMap, hidden, api, gridRef, scrollRef, onKeyDown, fillPreview, dark, onAddRows }) {
   const cols = sheet.cols; const rows = sheet.rows;
   const colW = (c) => sheet.colW[c] || DEFAULT_W; const rowH = (r) => sheet.rowH[r] || DEFAULT_H;
   const totalW = ROWHDR + Array.from({ length: cols }, (_, c) => colW(c)).reduce((a, b) => a + b, 0);
@@ -140,9 +141,19 @@ const Grid = memo(function Grid({ sheet, comp, sel, editing, editor, hlMap, xrMa
   const onCtx = (e) => { const td = e.target.closest("td[data-r]"); if (!td) return; e.preventDefault(); api.cellContext(+td.dataset.r, +td.dataset.c, e); };
   const onTouch = (e) => { const t = e.touches[0]; const el = document.elementFromPoint(t.clientX, t.clientY); const td = el && el.closest && el.closest("td[data-r]"); if (td) api.cellTouch(+td.dataset.r, +td.dataset.c); };
   const fr = sheet.freezeRow; const fc = sheet.freezeCol;
-  const body = [];
-  for (let r = 0; r < rows; r++) {
-    if (hidden && hidden.has(r)) continue;
+  const [view, setView] = useState({ top: 0, h: 1000 });
+  useEffect(() => {
+    const el = scrollRef.current; if (!el) return undefined; let raf = 0;
+    const on = () => { if (raf) return; raf = requestAnimationFrame(() => { raf = 0; setView((v) => (v.top === el.scrollTop && v.h === el.clientHeight ? v : { top: el.scrollTop, h: el.clientHeight })); }); };
+    on(); el.addEventListener("scroll", on, { passive: true }); window.addEventListener("resize", on);
+    return () => { el.removeEventListener("scroll", on); window.removeEventListener("resize", on); if (raf) cancelAnimationFrame(raf); };
+  }, [scrollRef]);
+  const layout = useMemo(() => {
+    const vis = []; const tops = []; let y = 0;
+    for (let r = 0; r < rows; r++) { if (hidden && hidden.has(r)) continue; vis.push(r); tops.push(y); y += sheet.rowH[r] || DEFAULT_H; }
+    return { vis, tops, total: y };
+  }, [rows, sheet.rowH, hidden]);
+  const renderRow = (r) => {
     const tds = [];
     const rowSel = r >= g.r1 && r <= g.r2;
     tds.push(
@@ -156,13 +167,13 @@ const Grid = memo(function Grid({ sheet, comp, sel, editing, editor, hlMap, xrMa
       const addr = A(r, c); const cell = sheet.cells[addr]; const s = (cell && cell.s) || {};
       const val = comp.values.get(addr); const v = val === undefined ? null : val;
       const raw = cell ? cell.v : undefined;
-      let fmt = s.fmt; if (!fmt && typeof raw === "string" && /^=\s*(TODAY|DATE|NOW)\s*\(/i.test(raw)) fmt = "date";
+      let fmt = s.fmt; if (!fmt && typeof raw === "string" && DATE_FN_RE.test(raw)) fmt = "date";
       const inSel = rowSel && c >= g.c1 && c <= g.c2;
       let selMask = 0; if (inSel) selMask = 1 | (r === g.r1 ? 2 : 0) | (c === g.c2 ? 4 : 0) | (r === g.r2 ? 8 : 0) | (c === g.c1 ? 16 : 0);
       const isActive = r === sel.ar && c === sel.ac;
       let hl = hlMap && hlMap.get(addr);
       if (fp && r >= fp.r1 && r <= fp.r2 && c >= fp.c1 && c <= fp.c2) hl = { color: "#64748b", mask: (r === fp.r1 ? 2 : 0) | (c === fp.c2 ? 4 : 0) | (r === fp.r2 ? 8 : 0) | (c === fp.c1 ? 16 : 0) };
-      const cf = cfMap && cfMap.get(addr); const df = diffMap && diffMap.get(addr);
+      const cf = cfMap && cfMap.get(addr); const df = diffMap && diffMap.get(addr); const nt = sheet.notes && sheet.notes[addr];
       const stickyTop = fr && r === 0 ? COLHDR : null; const stickyLeft = fc && c === 0 ? ROWHDR : null;
       const type = s.type || (sheet.sliders && sheet.sliders[addr] ? "slider" : null);
       const isEditing = editing && editing.r === r && editing.c === c;
@@ -175,14 +186,27 @@ const Grid = memo(function Grid({ sheet, comp, sel, editing, editor, hlMap, xrMa
           cfBg={cf ? cf.bg || null : null} cfBar={cf ? cf.bar || 0 : 0} cfBarColor={cf ? cf.barColor || null : null}
           selMask={selMask} active={isActive} hlColor={hl ? hl.color : null} hlMask={hl ? hl.mask : 0}
           xr={xrMap ? xrMap.get(addr) || null : null} diff={df ? df.kind : null}
-          tip={df ? `${df.kind === "add" ? "Added" : df.kind === "clear" ? "Cleared" : "Edited"}\nBefore: ${df.before === "" ? "(blank)" : df.before}\nNow: ${df.after === "" ? "(blank)" : df.after}` : isErr(v) && v.msg ? v.err + " — " + v.msg : null}
+          note={!!nt} tip={df ? `${df.kind === "add" ? "Added" : df.kind === "clear" ? "Cleared" : "Edited"}\nBefore: ${df.before === "" ? "(blank)" : df.before}\nNow: ${df.after === "" ? "(blank)" : df.after}` : isErr(v) && v.msg ? v.err + " — " + v.msg : nt ? "Note: " + nt.t : null}
           dd={!!(sheet.validation && sheet.validation[addr])} handle={r === g.r2 && c === g.c2 && !editing}
           editor={isEditing ? editor : null} err={isErr(v)}
           stickyTop={stickyTop} stickyLeft={stickyLeft} z={stickyTop !== null && stickyLeft !== null ? 32 : stickyTop !== null ? 26 : 18} />
       );
     }
-    body.push(<tr key={r} style={{ height: rowH(r) }}>{tds}</tr>);
-  }
+    return <tr key={r} style={{ height: rowH(r) }}>{tds}</tr>;
+  };
+  const { vis, tops, total } = layout;
+  const lo = Math.max(0, view.top - COLHDR - 500), hi = view.top + view.h + 500;
+  let i0 = 0, i1 = vis.length - 1;
+  { let a = 0, b = vis.length - 1; while (a < b) { const m = (a + b) >> 1; if (tops[m] + rowH(vis[m]) < lo) a = m + 1; else b = m; } i0 = a; }
+  { let a = i0, b = vis.length - 1; while (a < b) { const m = (a + b + 1) >> 1; if (tops[m] > hi) b = m - 1; else a = m; } i1 = a; }
+  const body = [];
+  const frozen0 = fr && vis[0] === 0;
+  if (frozen0 && i0 > 0) body.push(renderRow(0));
+  const topGap = vis.length ? tops[i0] - (frozen0 && i0 > 0 ? rowH(0) : 0) : 0;
+  if (topGap > 0) body.push(<tr key="gap-top" aria-hidden="true" style={{ height: topGap }}><td colSpan={cols + 1} style={{ padding: 0, border: 0 }} /></tr>);
+  for (let k = i0; k <= i1 && k < vis.length; k++) body.push(renderRow(vis[k]));
+  const botGap = vis.length ? total - (tops[i1] + rowH(vis[i1])) : 0;
+  if (botGap > 0) body.push(<tr key="gap-bot" aria-hidden="true" style={{ height: botGap }}><td colSpan={cols + 1} style={{ padding: 0, border: 0 }} /></tr>);
   return (
     <div ref={scrollRef} className="relative min-h-0 flex-1 overflow-auto bg-white dark:bg-slate-900 hm-scroll" onKeyDown={onKeyDown}>
       <div ref={gridRef} tabIndex={0} className="outline-none" aria-label="Spreadsheet grid">
@@ -205,7 +229,7 @@ const Grid = memo(function Grid({ sheet, comp, sel, editing, editor, hlMap, xrMa
           </thead>
           <tbody onMouseDown={onDown} onMouseOver={onOver} onDoubleClick={onDbl} onContextMenu={onCtx} onTouchStart={onTouch}>{body}</tbody>
         </table>
-        <div className="h-10" />
+        <div className="flex h-14 items-center pl-14"><button type="button" onClick={onAddRows} className="rounded-md border border-dashed border-slate-300 px-3 py-1 text-[12px] font-semibold text-slate-500 hover:border-amber-500 hover:text-amber-700 dark:border-slate-700 dark:text-slate-400">+ Add 1,000 rows <span className="font-normal text-slate-400">({rows.toLocaleString("en-IN")} now)</span></button></div>
       </div>
     </div>
   );

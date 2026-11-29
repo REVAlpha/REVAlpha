@@ -54,8 +54,11 @@ function App() {
 
   /* ----- derived ----- */
   const engine = useMemo(() => createEngine(wb), [wb.sheets, wb.names]);
-  const comp = useMemo(() => engine.computeSheet(sheet.id), [engine, sheet.id]);
-  const graph = useMemo(() => buildDependencyGraph(wb), [wb.sheets, wb.names]);
+  const comp = useMemo(() => ({ values: engine.lazyValues(sheet.id) }), [engine, sheet.id]);
+  const needGraph = xray || drawer === "whatif";
+  const graphRef = useRef({ key: null, g: null });
+  const getGraph = () => { if (graphRef.current.key !== wb.sheets || graphRef.current.names !== wb.names) graphRef.current = { key: wb.sheets, names: wb.names, g: buildDependencyGraph(wb) }; return graphRef.current.g; };
+  const graph = needGraph ? getGraph() : null;
   const cfMap = useMemo(() => evalCF(sheet, comp.values), [sheet, comp]);
   const rng = { r1: Math.min(sel.ar, sel.fr), r2: Math.max(sel.ar, sel.fr), c1: Math.min(sel.ac, sel.fc), c2: Math.max(sel.ac, sel.fc) };
   const activeAddr = A(sel.ar, sel.ac);
@@ -130,7 +133,14 @@ function App() {
   const auditAt = useMemo(() => new Date().toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit" }), [auditIssues]);
 
   /* ----- persistence ----- */
-  useEffect(() => { const t = setTimeout(() => { setSaveState(LS.set(STORE_KEY, { ...wb, activeSheet: activeId }) ? "saved" : "unsaved"); }, 450); setSaveState("saving"); return () => clearTimeout(t); }, [wb, activeId]);
+  const warnedBig = useRef(false);
+  useEffect(() => {
+    const t = setTimeout(() => {
+      let json; try { json = JSON.stringify({ ...wb, activeSheet: activeId }); } catch (e) { setSaveState("unsaved"); return; }
+      if (json.length > 4500000) { setSaveState("toolarge"); if (!warnedBig.current) { warnedBig.current = true; toast("This workbook is too large for browser auto-save. Use File → Export (.xlsx or .json) to keep your work.", "warn"); } return; }
+      try { window.localStorage.setItem(STORE_KEY, json); setSaveState("saved"); } catch (e) { setSaveState("unsaved"); }
+    }, 700); setSaveState("saving"); return () => clearTimeout(t);
+  }, [wb, activeId]);
   useEffect(() => { LS.set("hmsheets.dark", dark); }, [dark]);
   useEffect(() => { LS.set("hmsheets.dock", chartDock); }, [chartDock]);
   const setCustomWords = (w) => { setCustomWordsState(w); LS.set("hmsheets.words", w); };
@@ -142,23 +152,27 @@ function App() {
   /* ----- history & commits ----- */
   const commit = useCallback((fn, opts) => {
     const prev = wbRef.current; const next = fn(prev); if (!next || next === prev) return false;
-    if (!(opts && opts.noHistory)) { const h = hist.current; h.past.push(prev); if (h.past.length > 50) h.past.shift(); h.future = []; }
+    if (!(opts && opts.noHistory)) { const h = hist.current; h.past.push(prev); const big = next.sheets.reduce((a, x) => a + Object.keys(x.cells).length, 0) > 60000; const cap = big ? 15 : 50; while (h.past.length > cap) h.past.shift(); h.future = []; }
     wbRef.current = next; setWb(next); return true;
   }, []);
   const pushHistory = () => { const h = hist.current; h.past.push(wbRef.current); if (h.past.length > 50) h.past.shift(); h.future = []; setTick((t) => t + 1); };
   const undo = () => { const h = hist.current; if (!h.past.length) return toast("Nothing to undo."); const prev = h.past.pop(); h.future.push(wbRef.current); wbRef.current = prev; setWb(prev); setEdit(null); };
   const redo = () => { const h = hist.current; if (!h.future.length) return toast("Nothing to redo."); const next = h.future.pop(); h.past.push(wbRef.current); wbRef.current = next; setWb(next); setEdit(null); };
   const updSheet = (fn, opts, sid) => commit((w) => mapSheet(w, sid || sheet.id, fn), opts);
-  const setCells = (patch, opts, sid) => updSheet((s) => patchCells(s, patch), opts, sid);
+  const changeLog = (sh, patch) => { const out = []; const ts = Date.now(); for (const [a, val] of Object.entries(patch)) { const before = sh.cells[a] ? sh.cells[a].v ?? "" : ""; const after = val === null ? "" : val.v !== undefined ? val.v : before; if (String(before) !== String(after)) out.push({ ts, sid: sh.id, addr: a, b: String(before).slice(0, 200), a: String(after).slice(0, 200) }); } return out; };
+  const withLog = (w, entries) => (entries.length ? { ...w, log: [...(w.log || []), ...entries].slice(-500) } : w);
+  const logEvent = (label, sid) => commit((w) => withLog(w, [{ ts: Date.now(), sid: sid || sheet.id, addr: "", b: "", a: label, ev: 1 }]), { noHistory: true });
+  const setCells = (patch, opts, sid) => commit((w) => { const id = sid || sheet.id; const sh = w.sheets.find((x) => x.id === id); return withLog(mapSheet(w, id, (x) => patchCells(x, patch)), opts && opts.noLog ? [] : changeLog(sh, patch)); }, opts);
 
   /* ----- selection helpers ----- */
   const focusGrid = () => { if (gridRef.current) gridRef.current.focus({ preventScroll: true }); };
   const select = (r, c, extend) => { pendingScroll.current = true; setSel((s) => (extend ? { ...s, fr: r, fc: c } : { ar: r, ac: c, fr: r, fc: c })); };
   const ensureVisible = (r, c) => {
-    const sc = scrollRef.current; const grid = gridRef.current; if (!sc || !grid) return;
-    const td = grid.querySelector(`td[data-r="${r}"][data-c="${c}"]`); if (!td) return;
+    const sc = scrollRef.current; if (!sc) return;
+    let top = COLHDR; for (let k = 0; k < r; k++) if (!(hidden && hidden.has(k))) top += sheet.rowH[k] || DEFAULT_H;
+    let left = ROWHDR; for (let k = 0; k < c; k++) left += sheet.colW[k] || DEFAULT_W;
+    const h = sheet.rowH[r] || DEFAULT_H, w = sheet.colW[c] || DEFAULT_W;
     const stickyTop = COLHDR + (sheet.freezeRow && r > 0 ? sheet.rowH[0] || DEFAULT_H : 0); const stickyLeft = ROWHDR + (sheet.freezeCol && c > 0 ? sheet.colW[0] || DEFAULT_W : 0);
-    const top = td.offsetTop, left = td.offsetLeft, h = td.offsetHeight, w = td.offsetWidth;
     if (!(sheet.freezeRow && r === 0)) { if (top - sc.scrollTop < stickyTop) sc.scrollTop = top - stickyTop; else if (top + h > sc.scrollTop + sc.clientHeight) sc.scrollTop = top + h - sc.clientHeight + 2; }
     if (!(sheet.freezeCol && c === 0)) { if (left - sc.scrollLeft < stickyLeft) sc.scrollLeft = left - stickyLeft; else if (left + w > sc.scrollLeft + sc.clientWidth) sc.scrollLeft = left + w - sc.clientWidth + 2; }
   };
@@ -169,10 +183,10 @@ function App() {
   /* ----- editing ----- */
   const startEdit = (r, c, text, src, mode) => { pendingEdit.current = src === "cell"; setAcOff(false); setAcIdx(0); setEdit({ r, c, text, src, mode: mode || "edit", orig: (sheet.cells[A(r, c)] || {}).v ?? "", caret: text.length, sid: sheet.id }); };
   const writeRaw = (sid, r, c, text, opts) => {
-    const sh = wbRef.current.sheets.find((s) => s.id === sid); const cur = sh.cells[A(r, c)]; const n = normalizeTyped(text, cur && cur.s);
+    const sh = wbRef.current.sheets.find((s) => s.id === sid); const cur = sh.cells[A(r, c)]; const n = normalizeTyped(text, cur && cur.s); if (DATE_FN_RE.test(text) && !(n.s && n.s.fmt)) n.s = { ...(n.s || {}), fmt: "date" };
     const list = sh.validation && sh.validation[A(r, c)];
     if (list && text !== "" && !isFormula(text) && !list.some((o) => o.toLowerCase() === String(text).trim().toLowerCase())) toast(`"${text}" is not in the dropdown list for ${A(r, c)}.`, "warn");
-    commit((w) => mapSheet(w, sid, (s) => patchCells(s, { [A(r, c)]: { v: n.v, s: n.s } })), opts);
+    commit((w) => { const p = { [A(r, c)]: { v: n.v, s: n.s } }; return withLog(mapSheet(w, sid, (s) => patchCells(s, p)), opts && opts.noLog ? [] : changeLog(w.sheets.find((x) => x.id === sid), p)); }, opts);
   };
   const commitEdit = (dr, dc) => {
     pendingEdit.current = false; const e = edit; if (!e) return;
@@ -199,6 +213,15 @@ function App() {
       if (ev.key === "Tab" || (ev.key === "Enter" && !ev.ctrlKey)) { ev.preventDefault(); applySuggestion(suggestions[Math.min(acIdx, suggestions.length - 1)]); return; }
       if (ev.key === "Escape") { ev.preventDefault(); setAcOff(true); return; }
     }
+    if (ev.key === "F4" && isFormula(e.text)) {
+      ev.preventDefault(); const caret = e.caret ?? e.text.length; const body = e.text.slice(1); let toks; try { toks = tokenize(body); } catch (er) { return; }
+      const t = toks.find((x) => x.t === "ref" && caret - 1 >= x.s && caret - 1 <= x.e) || [...toks].reverse().find((x) => x.t === "ref" && x.e <= caret - 1);
+      if (!t) return; const cyc = !t.ac && !t.ar ? [1, 1] : t.ac && t.ar ? [0, 1] : !t.ac && t.ar ? [1, 0] : [0, 0];
+      const txt = (t.sheetText || "") + (cyc[0] ? "$" : "") + colName(t.c) + (cyc[1] ? "$" : "") + (t.r + 1);
+      const nb = body.slice(0, t.s) + txt + body.slice(t.e); const nc = 1 + t.s + txt.length;
+      setEdit({ ...e, text: "=" + nb, caret: nc });
+      setTimeout(() => { const el = e.src === "bar" ? barRef.current : cellEdRef.current; if (el) { try { el.setSelectionRange(nc, nc); } catch (er) { /* ignore */ } } }, 0); return;
+    }
     if (ev.key === "Enter") { ev.preventDefault(); commitEdit(ev.shiftKey ? -1 : 1, 0); }
     else if (ev.key === "Tab") { ev.preventDefault(); commitEdit(0, ev.shiftKey ? -1 : 1); }
     else if (ev.key === "Escape") { ev.preventDefault(); cancelEdit(); }
@@ -214,7 +237,7 @@ function App() {
   const styleSel = (fn) => { const patch = {}; forSel((r, c, a) => { const cur = sheet.cells[a] || {}; const s = fn({ ...(cur.s || {}) }); for (const k of Object.keys(s)) if (s[k] === undefined || s[k] === null || s[k] === "") delete s[k]; patch[a] = { v: cur.v ?? "", s }; }); setCells(patch); };
   const activeStyle = (activeCell && activeCell.s) || {};
   const toggleStyle = (key) => { const on = !activeStyle[key]; styleSel((s) => ({ ...s, [key]: on ? 1 : undefined })); };
-  const setFmt = (fmt) => { const on = activeStyle.fmt !== fmt; styleSel((s) => ({ ...s, fmt: on ? fmt : undefined })); toast(on ? { inr: "₹ Indian format applied (12,34,567).", lakh: "₹ Lakh / Crore short format applied.", usd: "$ format applied.", pct: "% format applied." }[fmt] : "Number format cleared."); };
+  const setFmt = (fmt) => { const on = activeStyle.fmt !== fmt; styleSel((s) => ({ ...s, fmt: on ? fmt : undefined })); toast(on ? { inr: "₹ Indian format applied (12,34,567).", lakh: "₹ Lakh / Crore short format applied.", usd: "$ format applied.", pct: "% format applied.", date: "Date format applied (29-Nov-2026)." }[fmt] : "Number format cleared."); };
   const setType = (type) => {
     const patch = {};
     forSel((r, c, a) => { const cur = sheet.cells[a] || {}; const s = { ...(cur.s || {}) }; if (type) s.type = type; else delete s.type; let v = cur.v ?? ""; if (type === "checkbox") { const lit = parseLiteral(v); if (typeof lit !== "boolean" && !isFormula(v)) v = lit === 1 || /^(yes|y|done|x)$/i.test(String(v)) ? "TRUE" : "FALSE"; if (s.al === undefined) s.al = "c"; } patch[a] = { v, s }; });
@@ -234,8 +257,8 @@ function App() {
     return { r1: headerLike ? r1 + 1 : r1, r2, c1: 0, c2: ur.c2 };
   };
   const colRun = () => { let r1 = sel.ar, r2 = sel.ar; const has = (r) => { const cl = sheet.cells[A(r, sel.ac)]; return cl && cl.v !== "" && cl.v !== undefined; }; while (r1 > 0 && has(r1 - 1)) r1--; while (r2 < sheet.rows - 1 && has(r2 + 1)) r2++; return { r1, r2 }; };
-  const doSort = (dir) => { const b = blockFor(); if (!b) return toast("Nothing to sort.", "warn"); updSheet((s) => sortSheet(s, values, b, sel.ac, dir)); toast(`Sorted rows ${b.r1 + 1}–${b.r2 + 1} by column ${colName(sel.ac)} ${dir === "desc" ? "big → small" : "small → big"}.`); };
-  const doDedupe = () => { const b = blockFor(); if (!b) return toast("Nothing to check.", "warn"); const cols = rng.c2 > rng.c1 ? Array.from({ length: rng.c2 - rng.c1 + 1 }, (_, i) => rng.c1 + i) : Array.from({ length: b.c2 - b.c1 + 1 }, (_, i) => b.c1 + i); const res = removeDuplicateRows(sheet, values, b, cols); if (!res.removed) return toast("No duplicate rows found in rows " + (b.r1 + 1) + "–" + (b.r2 + 1) + "."); updSheet(() => res.sheet); toast(`Removed ${res.removed} duplicate row${res.removed > 1 ? "s" : ""}.`); };
+  const doSort = (dir) => { const b = blockFor(); if (!b) return toast("Nothing to sort.", "warn"); updSheet((s) => sortSheet(s, values, b, sel.ac, dir)); logEvent(`Sorted rows ${b.r1 + 1}–${b.r2 + 1} by ${colName(sel.ac)}`); toast(`Sorted rows ${b.r1 + 1}–${b.r2 + 1} by column ${colName(sel.ac)} ${dir === "desc" ? "big → small" : "small → big"}.`); };
+  const doDedupe = () => { const b = blockFor(); if (!b) return toast("Nothing to check.", "warn"); const cols = rng.c2 > rng.c1 ? Array.from({ length: rng.c2 - rng.c1 + 1 }, (_, i) => rng.c1 + i) : Array.from({ length: b.c2 - b.c1 + 1 }, (_, i) => b.c1 + i); const res = removeDuplicateRows(sheet, values, b, cols); if (!res.removed) return toast("No duplicate rows found in rows " + (b.r1 + 1) + "–" + (b.r2 + 1) + "."); updSheet(() => res.sheet); logEvent(`Removed ${res.removed} duplicate rows`); toast(`Removed ${res.removed} duplicate row${res.removed > 1 ? "s" : ""}.`); };
   const doTrim = () => { const g = rng.r2 > rng.r1 || rng.c2 > rng.c1 ? rng : usedRange(sheet); if (!g) return; const res = trimCells(sheet, g); if (!res.n) return toast("No extra spaces found."); updSheet(() => res.sheet); toast(`Trimmed ${res.n} cell${res.n > 1 ? "s" : ""}.`); };
   const doFillBlanks = () => { const g = rng.r2 > rng.r1 ? rng : (() => { const b = dataBlock(sheet, values, null); if (b && sel.ar >= b.r1 && sel.ar <= b.r2) return { r1: b.r1, r2: b.r2, c1: sel.ac, c2: sel.ac }; let r2 = sel.ar; for (let r = sel.ar; r < sheet.rows; r++) { const cl = sheet.cells[A(r, sel.ac)]; if (cl && cl.v !== "" && cl.v !== undefined) r2 = r; } return r2 > sel.ar ? { r1: sel.ar, r2, c1: sel.ac, c2: sel.ac } : null; })(); if (!g) return; const res = fillDownBlanks(sheet, g); if (!res.filled) return toast("No blank cells below a value in that range."); updSheet(() => res.sheet); toast(`Filled ${res.filled} blank cell${res.filled > 1 ? "s" : ""}.`); };
   const doSplit = (delim) => { const g = rng.r2 > rng.r1 ? rng : colRun(); const res = splitColumn(sheet, g, sel.ac, delim); if (res.parts < 2) return toast("No cells contained that delimiter.", "warn"); updSheet(() => res.sheet); toast(`Split into ${res.parts} columns.`); };
@@ -255,7 +278,7 @@ function App() {
   const duplicateSheet = (id) => { const sh = wbRef.current.sheets.find((s) => s.id === id); if (!sh) return; const copy = JSON.parse(JSON.stringify(sh)); copy.id = "s_" + uid(); const names = new Set(wbRef.current.sheets.map((s) => s.name.toLowerCase())); let n = sh.name + " (copy)"; let k = 2; while (names.has(n.toLowerCase())) n = sh.name + " (copy " + k++ + ")"; copy.name = n; copy.charts = (copy.charts || []).map((c) => ({ ...c, id: uid() })); commit((w) => { const i = w.sheets.findIndex((s) => s.id === id); const sheets = [...w.sheets]; sheets.splice(i + 1, 0, copy); return { ...w, sheets }; }); setActiveId(copy.id); };
   const deleteSheet = (id) => { if (wbRef.current.sheets.length < 2) return toast("A workbook needs at least one sheet.", "warn"); commit((w) => { const names = {}; for (const [n, d] of Object.entries(w.names)) if (d.sheet !== id) names[n] = d; return { ...w, sheets: w.sheets.filter((s) => s.id !== id), names }; }); };
   const saveSnapshot = (name) => { commit((w) => ({ ...w, snapshots: [...w.snapshots, { id: uid(), name, ts: Date.now(), sheets: JSON.parse(JSON.stringify(w.sheets)), names: { ...w.names } }].slice(-20) })); toast(`Checkpoint "${name}" saved.`); };
-  const restoreSnapshot = (id) => { const sn = wbRef.current.snapshots.find((s) => s.id === id); if (!sn) return; commit((w) => ({ ...w, sheets: JSON.parse(JSON.stringify(sn.sheets)), names: { ...sn.names } })); setDiffId(null); toast(`Restored "${sn.name}". Press Ctrl+Z to undo.`); };
+  const restoreSnapshot = (id) => { const sn = wbRef.current.snapshots.find((s) => s.id === id); if (!sn) return; commit((w) => withLog({ ...w, sheets: JSON.parse(JSON.stringify(sn.sheets)), names: { ...sn.names } }, [{ ts: Date.now(), sid: sheet.id, addr: "", b: "", a: `Restored checkpoint "${sn.name}"`, ev: 1 }])); setDiffId(null); toast(`Restored "${sn.name}". Press Ctrl+Z to undo.`); };
   const fixIssue = (it) => {
     const sh = wbRef.current.sheets.find((s) => s.id === it.sid); const p = parseA1(it.addr);
     for (const d of [-1, 1, -2, 2]) { const src = sh.cells[A(p.r + d, p.c)]; if (src && isFormula(src.v)) { const f = shiftFormula(src.v, -d, 0); setCells({ [it.addr]: { v: f } }, null, it.sid); toast(`${it.addr} now uses ${f}`); setAuditTick((t) => t + 1); return; } }
@@ -271,8 +294,8 @@ function App() {
     const cell = sheet.cells[activeAddr];
     if (cell && isFormula(cell.v)) { target = activeAddr; const v = values.get(activeAddr); if (typeof v === "number") value = String(Math.round(v * 1.1 * 100) / 100); }
     if (target) {
-      const prec = precedentsOf(graph, sheet.id, sel.ar, sel.ac, 6); let best = null;
-      for (const [k, d] of prec.cells) { if (graph.has(k)) continue; const [sid, rc] = k.split("!"); const [r, c] = rc.split(",").map(Number); const sh = wb.sheets.find((s) => s.id === sid); const cl = sh && sh.cells[A(r, c)]; if (!cl || typeof parseLiteral(cl.v) !== "number") continue; const score = (sh.sliders[A(r, c)] ? -10 : 0) + (Object.values(wb.names).some((n) => n.sheet === sid && n.ref === A(r, c)) ? -5 : 0) + d; if (!best || score < best.score) best = { score, sid, addr: A(r, c) }; }
+      const gph = getGraph(); const prec = precedentsOf(gph, sheet.id, sel.ar, sel.ac, 6); let best = null;
+      for (const [k, d] of prec.cells) { if (gph.has(k)) continue; const [sid, rc] = k.split("!"); const [r, c] = rc.split(",").map(Number); const sh = wb.sheets.find((s) => s.id === sid); const cl = sh && sh.cells[A(r, c)]; if (!cl || typeof parseLiteral(cl.v) !== "number") continue; const score = (sh.sliders[A(r, c)] ? -10 : 0) + (Object.values(wb.names).some((n) => n.sheet === sid && n.ref === A(r, c)) ? -5 : 0) + d; if (!best || score < best.score) best = { score, sid, addr: A(r, c) }; }
       if (best) { const nm = Object.entries(wb.names).find(([, n]) => n.sheet === best.sid && n.ref === best.addr); changing = nm ? nm[0] : refLabel(wb, best.sid, best.addr, sheet.id); }
     }
     return { target, changing, value };
@@ -327,7 +350,7 @@ function App() {
       const ext = (f.name.split(".").pop() || "").toLowerCase(); const base = f.name.replace(/\.[^.]+$/, "").slice(0, 30) || "Imported";
       try {
         if (ext === "xlsx" || ext === "xls" || ext === "xlsm" || ext === "ods") {
-          const book = XLSX.read(await f.arrayBuffer(), { type: "array", cellFormula: true, cellNF: true });
+          const book = XLSX.read(await f.arrayBuffer(), { type: "array", cellFormula: true, cellNF: true, cellStyles: true });
           const added = []; const idByName = {};
           for (const nm of book.SheetNames) { const sh = sheetFromXlsx(book.Sheets[nm], nm); added.push(sh); idByName[nm.toLowerCase()] = sh.id; }
           const names = {};
@@ -385,7 +408,7 @@ function App() {
     if (id.startsWith("fn:")) return insertFunction(id.slice(3));
     if (id.startsWith("hm:")) return hospitality(id.slice(3));
     switch (id) {
-      case "fmt:inr": return setFmt("inr"); case "fmt:lakh": return setFmt("lakh"); case "fmt:usd": return setFmt("usd"); case "fmt:pct": return setFmt("pct"); case "fmt:bold": return toggleStyle("b");
+      case "fmt:inr": return setFmt("inr"); case "fmt:lakh": return setFmt("lakh"); case "fmt:usd": return setFmt("usd"); case "fmt:pct": return setFmt("pct"); case "fmt:date": return setFmt("date"); case "fmt:bold": return toggleStyle("b");
       case "type:checkbox": return setType("checkbox"); case "type:status": return setType("status"); case "type:progress": return setType("progress");
       case "cf": return setModal({ type: "cf" }); case "dedupe": return doDedupe(); case "trim": return doTrim(); case "fillblanks": return doFillBlanks();
       case "split": return setModal({ type: "split", sample: (sheet.cells[activeAddr] || {}).v });
@@ -430,6 +453,8 @@ function App() {
       isF ? { label: "Goal Seek…", icon: Target, accent: true, run: () => setModal({ type: "goalseek", defaults: goalDefaults() }) } : null,
       { label: xray ? "Hide Formula X-Ray" : "Formula X-Ray", icon: ScanEye, accent: true, run: () => setXray((v) => !v) },
       diffMap && diffMap.get(activeAddr) ? { label: "Restore cell from checkpoint", icon: RotateCcw, accent: true, run: () => setCells({ [activeAddr]: { v: diffMap.get(activeAddr).before } }) } : null,
+      { label: (sheet.notes || {})[activeAddr] ? "Edit note…" : "Add note…", icon: StickyNote, run: () => setModal({ type: "note" }) },
+      { label: "Edit history for this cell…", icon: ListOrdered, run: () => setModal({ type: "cellhist" }) },
       { label: nameEntry ? `Rename variable “${nameEntry[0]}”…` : "Name this cell (Named Variable)…", icon: Tag, run: () => setModal({ type: "name" }) }, "-",
       { label: `Insert ${nr > 1 ? nr + " rows" : "row"} above`, icon: Rows3, run: () => structural("row", rng.r1, nr) }, { label: `Insert ${nr > 1 ? nr + " rows" : "row"} below`, icon: Rows3, run: () => structural("row", rng.r2 + 1, nr) },
       { label: `Delete ${nr > 1 ? nr + " rows" : "row " + (rng.r1 + 1)}`, icon: Trash2, run: () => structural("row", rng.r1, -nr) },
@@ -571,6 +596,8 @@ function App() {
     if (mod && (k === "b" || k === "B")) { e.preventDefault(); toggleStyle("b"); return; }
     if (mod && (k === "i" || k === "I")) { e.preventDefault(); toggleStyle("i"); return; }
     if (mod && (k === "a" || k === "A")) { e.preventDefault(); H.selectAll(); return; }
+    if (mod && k === ";") { e.preventDefault(); const d = new Date(); writeRaw(sheet.id, sel.ar, sel.ac, d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0")); return; }
+    if (e.altKey && (k === "=" || e.code === "Equal")) { e.preventDefault(); insertFunction("SUM"); return; }
     if (mod && (k === "d" || k === "D")) { e.preventDefault(); if (rng.r2 > rng.r1) updSheet((s) => fillFrom(s, { ...rng, r2: rng.r1 }, rng)); return; }
     if (k === " " && activeStyle.type === "checkbox") { e.preventDefault(); setCells({ [activeAddr]: { v: values.get(activeAddr) === true ? "FALSE" : "TRUE" } }); return; }
     if (k.length === 1 && !mod && !e.altKey) { e.preventDefault(); if (sheet.sliders[activeAddr]) return toast("This cell is a slider. Drag it, or remove the slider to type.", "warn"); startEdit(sel.ar, sel.ac, k, "cell", "enter"); }
@@ -673,6 +700,7 @@ function App() {
           <IconBtn label="₹ Lakh / Crore short" active={activeStyle.fmt === "lakh"} onClick={() => setFmt("lakh")}><span className="text-[11.5px] font-bold">L/Cr</span></IconBtn>
           <IconBtn icon={DollarSign} label="US Dollar format" active={activeStyle.fmt === "usd"} onClick={() => setFmt("usd")} />
           <IconBtn icon={Percent} label="Percent format" active={activeStyle.fmt === "pct"} onClick={() => setFmt("pct")} />
+          <IconBtn icon={CalendarDays} label="Date format" active={activeStyle.fmt === "date"} onClick={() => setFmt("date")} />
           <IconBtn icon={CheckSquare} label="Smart cell type" active={!!activeStyle.type} onClick={typeMenu}><ChevronDown size={12} /></IconBtn>
           <Divider />
           <IconBtn icon={Snowflake} label={sheet.freezeRow ? "Unfreeze top row" : "Freeze top row"} active={sheet.freezeRow} onClick={() => runAction("freeze:row")} />
@@ -717,7 +745,7 @@ function App() {
         {/* zone 3: grid + drawer */}
         <div className="relative flex min-h-0 flex-1">
           <div className="flex min-w-0 flex-1 flex-col">
-            <Grid sheet={sheet} comp={comp} sel={sel} editing={edit && edit.sid === sheet.id ? edit : null} editor={editorEl} hlMap={hlMap} xrMap={xrInfo ? xrInfo.map : null} cfMap={cfMap} diffMap={diffMap} hidden={hidden} api={api} gridRef={gridRef} scrollRef={scrollRef} onKeyDown={gridKey} fillPreview={fillPreview} dark={dark} />
+            <Grid sheet={sheet} comp={comp} sel={sel} editing={edit && edit.sid === sheet.id ? edit : null} editor={editorEl} hlMap={hlMap} xrMap={xrInfo ? xrInfo.map : null} cfMap={cfMap} diffMap={diffMap} hidden={hidden} api={api} gridRef={gridRef} scrollRef={scrollRef} onKeyDown={gridKey} fillPreview={fillPreview} dark={dark} onAddRows={() => { updSheet((s) => ({ ...s, rows: Math.min(100000, s.rows + 1000) }), { noHistory: true }); toast("Added 1,000 rows."); }} />
             {chartDock === "bottom" && (sheet.charts || []).length ? (
               <div className="flex max-h-[300px] shrink-0 gap-3 overflow-x-auto border-t border-slate-200 bg-slate-50 p-3 dark:border-slate-800 dark:bg-slate-950 hm-scroll">
                 {sheet.charts.map((ch) => <div key={ch.id} className="w-[380px] shrink-0"><ChartCard sheet={sheet} comp={comp} chart={ch} dark={dark} height={190} onUpdate={(p) => updSheet((s) => ({ ...s, charts: s.charts.map((c) => (c.id === ch.id ? { ...c, ...p } : c)) }))} onDelete={() => updSheet((s) => ({ ...s, charts: s.charts.filter((c) => c.id !== ch.id) }))} /></div>)}
@@ -732,7 +760,7 @@ function App() {
                 {drawer === "charts" ? <ChartsPanel sheet={sheet} comp={comp} dark={dark} selRange={rangeA1(rng)} onAdd={addChart} dock={chartDock} setDock={setChartDock} onUpdate={(id, p) => updSheet((s) => ({ ...s, charts: s.charts.map((c) => (c.id === id ? { ...c, ...p } : c)) }), { noHistory: !!p.title })} onDelete={(id) => updSheet((s) => ({ ...s, charts: s.charts.filter((c) => c.id !== id) }))} /> : null}
                 {drawer === "whatif" ? <WhatIfPanel wb={wb} engine={engine} graph={graph} activeIsNumeric={!!isNumericLiteral} onConvertActive={() => sliderFor(sel.ar, sel.ac)} onJump={jump} onSlideStart={() => pushHistory()} onSlide={(sid, addr, v) => commit((w) => mapSheet(w, sid, (s) => patchCells(s, { [addr]: { v: String(v) } })), { noHistory: true })} onRemove={(sid, addr) => commit((w) => mapSheet(w, sid, (s) => { const sl = { ...s.sliders }; delete sl[addr]; return { ...s, sliders: sl }; }))} /> : null}
                 {drawer === "audit" ? <AuditPanel issues={auditIssues} ranAt={"at " + auditAt} onJump={jump} onFix={fixIssue} onRescan={() => setAuditTick((t) => t + 1)} /> : null}
-                {drawer === "snapshots" ? <SnapshotsPanel wb={wb} diffId={diffId} setDiffId={setDiffId} onSave={saveSnapshot} onRestore={restoreSnapshot} onDelete={(id) => { commit((w) => ({ ...w, snapshots: w.snapshots.filter((s) => s.id !== id) })); if (diffId === id) setDiffId(null); }} activeSheetId={sheet.id} /> : null}
+                {drawer === "snapshots" ? <SnapshotsPanel wb={wb} diffId={diffId} setDiffId={setDiffId} onSave={saveSnapshot} onRestore={restoreSnapshot} onDelete={(id) => { commit((w) => ({ ...w, snapshots: w.snapshots.filter((s) => s.id !== id) })); if (diffId === id) setDiffId(null); }} activeSheetId={sheet.id} onJump={jump} /> : null}
               </Drawer>
             </div>) : null}
           {dragOver ? <div className="pointer-events-none absolute inset-3 z-50 flex items-center justify-center rounded-xl border-2 border-dashed border-amber-500 bg-amber-50/80 text-[15px] font-semibold text-amber-900 dark:bg-slate-900/80 dark:text-amber-200">Drop CSV, TSV, JSON or XLSX to import</div> : null}
@@ -755,7 +783,7 @@ function App() {
           <div className="flex shrink-0 items-center gap-1 text-[12px] tabular-nums">
             {stats.n ? [["Sum", stats.sum], ["Avg", stats.avg], ["Min", stats.min], ["Max", stats.max]].map(([l, v]) => <button key={l} type="button" onClick={() => { copyText(plainNumber(v)); toast(l + " copied: " + plainNumber(v)); }} title={"Copy " + l} className="hidden rounded px-1.5 py-0.5 text-slate-500 hover:bg-amber-50 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-white md:inline"><span className="text-slate-400">{l}</span> <span className="font-semibold text-slate-700 dark:text-slate-200">{fmtStat(v)}</span></button>) : null}
             <button type="button" onClick={() => { copyText(String(stats.count)); toast("Count copied: " + stats.count); }} className="rounded px-1.5 py-0.5 text-slate-500 hover:bg-amber-50 dark:text-slate-400 dark:hover:bg-slate-800"><span className="text-slate-400">Count</span> <span className="font-semibold text-slate-700 dark:text-slate-200">{stats.count}</span></button>
-            <span className={"ml-1 h-2 w-2 rounded-full " + statusDot} title={saveState === "saved" ? "Saved in this browser" : saveState === "saving" ? "Saving…" : "Browser storage is blocked. Export to keep your work."} />
+            <span className={"ml-1 h-2 w-2 rounded-full " + statusDot} title={saveState === "saved" ? "Saved in this browser" : saveState === "saving" ? "Saving…" : saveState === "toolarge" ? "Too large for browser auto-save. Export to keep your work." : "Browser storage is blocked. Export to keep your work."} />
           </div>
         </footer>
       </div>
@@ -768,6 +796,8 @@ function App() {
       {modal && modal.type === "cf" ? <CFModal sheet={sheet} range={rangeA1(rng)} onClose={() => setModal(null)} onAdd={(rule) => { updSheet((s) => ({ ...s, cf: [...(s.cf || []), rule] })); toast("Rule added to " + rule.range + "."); }} onDelete={(id) => updSheet((s) => ({ ...s, cf: s.cf.filter((r) => r.id !== id) }))} /> : null}
       {modal && modal.type === "find" ? <FindModal wb={wb} sid={sheet.id} onClose={() => setModal(null)} onJump={jump} onReplace={(f, r, mc, all) => { let n = 0; const re = new RegExp(f.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), mc ? "g" : "gi"); commit((w) => ({ ...w, sheets: w.sheets.map((s) => { if (!all && s.id !== sheet.id) return s; const cells = {}; for (const [a, cell] of Object.entries(s.cells)) { const t = String(cell.v ?? ""); if (re.test(t)) { re.lastIndex = 0; n++; cells[a] = { ...cell, v: t.replace(re, r) }; } else cells[a] = cell; re.lastIndex = 0; } return { ...s, cells }; }) })); toast(`Replaced in ${n} cell${n === 1 ? "" : "s"}.`); }} /> : null}
       {modal && modal.type === "validation" ? <ValidationModal range={rangeA1(rng)} current={sheet.validation[activeAddr]} onClose={() => setModal(null)} onClear={() => { updSheet((s) => { const v = { ...s.validation }; forSel((r, c, a) => { delete v[a]; }); return { ...s, validation: v }; }); setModal(null); }} onSave={(list) => { updSheet((s) => { const v = { ...s.validation }; forSel((r, c, a) => { v[a] = list; }); return { ...s, validation: v }; }); toast("Dropdown added to " + rangeA1(rng) + "."); }} /> : null}
+      {modal && modal.type === "note" ? <NoteModal addr={activeAddr} current={(sheet.notes || {})[activeAddr]} onClose={() => setModal(null)} onSave={(t) => { const a = activeAddr; updSheet((s) => { const n = { ...(s.notes || {}) }; if (t.trim()) n[a] = { t: t.trim(), ts: Date.now() }; else delete n[a]; return { ...s, notes: n }; }); toast(t.trim() ? "Note saved on " + a + "." : "Note removed."); }} /> : null}
+      {modal && modal.type === "cellhist" ? <CellHistoryModal addr={activeAddr} entries={(wb.log || []).filter((x) => x.sid === sheet.id && x.addr === activeAddr)} onClose={() => setModal(null)} onRestore={(v) => { writeRaw(sheet.id, sel.ar, sel.ac, v); setModal(null); toast("Restored the earlier value of " + activeAddr + "."); }} /> : null}
       {modal && modal.type === "split" ? <SplitModal sample={modal.sample} onClose={() => setModal(null)} onApply={doSplit} /> : null}
       {modal && modal.type === "whatsapp" ? <WhatsAppModal text={modal.text} onClose={() => setModal(null)} onCopy={() => { copyText(modal.text).then((ok) => toast(ok ? "Copied. Paste it into WhatsApp." : "Copy was blocked. Select the text on the right and copy it.", ok ? undefined : "warn")); }} /> : null}
       {modal && modal.type === "confirm" ? <ConfirmModal title={modal.title} body={modal.body} confirm={modal.confirm} danger={modal.danger} onConfirm={modal.run} onClose={() => setModal(null)} /> : null}
