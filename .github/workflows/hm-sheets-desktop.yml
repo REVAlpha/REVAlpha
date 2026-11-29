@@ -1,0 +1,73 @@
+name: HM Sheets desktop
+
+on:
+  push:
+    branches: [ccr-956b2396-woitca]
+    paths: ["hm-sheets/**", ".github/workflows/hm-sheets-desktop.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  stage:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - name: Build page and Python files
+        working-directory: hm-sheets
+        run: |
+          npm ci --no-audit --no-fund
+          ./desktop/build-desktop.sh stage
+      - uses: actions/upload-artifact@v4
+        with: { name: app, path: hm-sheets/desktop/app, retention-days: 3 }
+
+  package:
+    needs: stage
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, target: win }
+          - { os: macos-latest, target: mac }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - uses: actions/download-artifact@v4
+        with: { name: app, path: hm-sheets/desktop/app }
+      - name: Package
+        shell: bash
+        working-directory: hm-sheets/desktop
+        env:
+          SKIP_STAGE: "1"
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+        run: ./build-desktop.sh ${{ matrix.target }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installer-${{ matrix.target }}
+          path: |
+            hm-sheets/desktop/dist/*.exe
+            hm-sheets/desktop/dist/*.dmg
+            hm-sheets/desktop/dist/*.zip
+          retention-days: 14
+
+  release:
+    needs: package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { pattern: installer-*, path: out, merge-multiple: true }
+      - name: Publish download page
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          ls -la out
+          TAG="hm-sheets-desktop-$(date -u +%Y%m%d-%H%M)-${GITHUB_SHA::7}"
+          gh release create "$TAG" out/* --repo "$REPO" --target "$GITHUB_SHA" \
+            --title "HM Sheets desktop ($(date -u '+%d %b %Y'))" \
+            --notes "Windows: download the .exe and run it. Mac: download the .dmg for your Mac (arm64 = Apple silicon M1 or newer, x64 = Intel). Both are unsigned, so the first launch shows a warning; see hm-sheets/desktop/README.md."

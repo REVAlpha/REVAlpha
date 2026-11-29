@@ -1,0 +1,15 @@
+<!doctype html><html><head><meta charset="utf-8"><title>Claude API key</title>
+<style>body{font:14px system-ui,sans-serif;margin:0;padding:22px 24px;color:#0f172a}h1{font-size:16px;margin:0 0 6px}p{color:#475569;margin:0 0 14px;line-height:1.45}input{width:100%;box-sizing:border-box;padding:9px 10px;border:1px solid #cbd5e1;border-radius:8px;font:13px ui-monospace,monospace}.row{display:flex;gap:8px;margin-top:16px;justify-content:flex-end}button{padding:8px 14px;border-radius:8px;border:1px solid #cbd5e1;background:#fff;font-weight:600;cursor:pointer}button.p{background:#1e293b;color:#fff;border-color:#1e293b}#s{font-size:12px;color:#64748b;margin-top:8px;min-height:16px}a{color:#9a7424}</style></head><body>
+<h1>Claude API key</h1>
+<p>Copilot, AI autofill and AI Flash Fill use Claude. Paste a key from <a href="https://console.anthropic.com/settings/keys" target="_blank">console.anthropic.com</a>. It is stored encrypted on this computer and only sent to Anthropic. Everything else works without a key.</p>
+<input id="k" type="password" placeholder="sk-ant-…" autocomplete="off" spellcheck="false">
+<div id="s"></div>
+<div class="row"><button id="rm">Remove key</button><button id="c">Cancel</button><button id="ok" class="p">Save</button></div>
+<script>
+const s=document.getElementById("s"),k=document.getElementById("k");
+hmDesktop.hasKey().then(h=>{s.textContent=h?"A key is saved. Paste a new one to replace it.":"No key saved."});
+document.getElementById("c").onclick=()=>hmDesktop.closeKey();
+document.getElementById("rm").onclick=async()=>{await hmDesktop.setKey("");s.textContent="Key removed.";};
+document.getElementById("ok").onclick=async()=>{const v=k.value.trim();if(!v){s.textContent="Paste a key first.";return;}await hmDesktop.setKey(v);s.textContent="Checking…";const r=await hmDesktop.ask("Reply with the word OK.");if(r.ok){s.textContent="Saved. Claude is connected.";setTimeout(()=>hmDesktop.closeKey(),700);}else{s.textContent="Saved, but the test failed: "+r.message;}};
+k.addEventListener("keydown",e=>{if(e.key==="Enter")document.getElementById("ok").click();});
+</script></body></html>
