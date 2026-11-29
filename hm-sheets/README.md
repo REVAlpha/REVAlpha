@@ -7,3 +7,5 @@ Spreadsheet app for Hospitality Minds, built as one React file.
 - `./build.sh` bundles React, Recharts, lucide-react, SheetJS and the compiled Tailwind CSS into `build/hm-sheets.html` (the published artifact) and `build/test.html` (a local wrapper with a charset, for opening from disk).
 
 Setup: `npm install` inside `hm-sheets/`, then `./build.sh`.
+
+Team test: run ./build.sh, copy test/team-test.html into build/, serve build/ over HTTP (python3 -m http.server), open team-test.html. It loads three users (two editors, one viewer) against an in-memory shared store.
