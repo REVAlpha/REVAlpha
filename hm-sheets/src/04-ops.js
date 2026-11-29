@@ -46,6 +46,8 @@ function structuralChange(wb, sid, axis, at, count) {
     if (filter && axis === "col") { const nc = moveIdx(filter.c); filter = nc === null ? null : { ...filter, c: nc }; }
     return {
       ...sh, cells, filter, validation: remap(sh.validation), sliders: remap(sh.sliders), notes: remap(sh.notes),
+      views: axis === "col" ? (sh.views || []).map((v) => { const o = { ...v }; for (const k of ["title", "groupBy", "date", "start", "end", "colorBy"]) if (typeof o[k] === "number" && o[k] >= 0) { const n = moveIdx(o[k]); o[k] = n === null ? -1 : n; } o.fields = (o.fields || []).map(moveIdx).filter((n) => n !== null); return o; }) : sh.views,
+      automations: axis === "col" ? (sh.automations || []).map((a) => ({ ...a, when: { ...a.when, c: moveIdx(a.when.c) ?? -1 }, then: a.then.map((t) => (t.c === undefined ? t : { ...t, c: moveIdx(t.c) ?? -1 })) })) : sh.automations,
       cf: (sh.cf || []).map((r) => ({ ...r, range: adjRange(r.range) })).filter((r) => r.range),
       charts: (sh.charts || []).map((ch) => ({ ...ch, range: adjRange(ch.range) })).filter((ch) => ch.range),
       rows: axis === "row" ? Math.max(10, sh.rows + count) : sh.rows, cols: axis === "col" ? Math.max(5, sh.cols + count) : sh.cols,

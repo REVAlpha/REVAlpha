@@ -65,6 +65,16 @@ const ACTIONS = [
   { id: "wb:new", group: "Workbook", label: "New blank workbook", kw: ["new workbook", "blank", "start fresh"], hi: ["naya workbook", "khaali workbook"] },
   { id: "wb:sample", group: "Workbook", label: "Reload Hospitality Minds sample", kw: ["sample", "demo data", "reset sample"], hi: ["demo dikhao", "sample wapas"] },
   { id: "dark", group: "View", label: "Toggle dark mode", kw: ["dark mode", "light mode", "theme"], hi: ["andhera", "raat mode", "dark karo"] },
+  // workspace (Notion-style)
+  { id: "view:board", group: "Workspace", label: "Board view (Kanban)", kw: ["board", "kanban", "cards", "status board"], hi: ["board banao", "kanban banao", "card mein dikhao"] },
+  { id: "view:calendar", group: "Workspace", label: "Calendar view", kw: ["calendar", "month view", "schedule"], hi: ["calendar dikhao", "mahina dikhao", "कैलेंडर"] },
+  { id: "view:timeline", group: "Workspace", label: "Timeline view (Gantt)", kw: ["timeline", "gantt", "roadmap", "plan"], hi: ["timeline dikhao", "samay rekha"] },
+  { id: "view:gallery", group: "Workspace", label: "Gallery view", kw: ["gallery", "cards grid"], hi: ["gallery dikhao"] },
+  { id: "view:grid", group: "Workspace", label: "Back to grid", kw: ["grid", "table view", "spreadsheet"], hi: ["table dikhao", "wapas grid"] },
+  { id: "page", group: "Workspace", label: "Open row as page", kw: ["open page", "row page", "details", "notion page"], hi: ["page kholo", "detail dikhao"] },
+  { id: "form", group: "Workspace", label: "New entry form", kw: ["form", "new entry", "add record", "add row"], hi: ["form bharo", "naya entry", "nayi entry", "record jodo"] },
+  { id: "automations", group: "Workspace", label: "Automations", kw: ["automation", "rules", "when then", "trigger"], hi: ["apne aap", "automation banao", "niyam"] },
+  { id: "aifill", group: "Workspace", label: "AI autofill a column", kw: ["ai autofill", "ai column", "fill with ai", "generate column"], hi: ["ai se bharo", "ai column", "ai likho"] },
   // power features
   { id: "slider", group: "Power", label: "Convert cell to Live What-If Slider…", kw: ["slider", "what if", "scenario", "live slider"], hi: ["slider banao", "agar to", "kya hoga agar", "what if karo"] },
   { id: "whatif", group: "Power", label: "What-If sliders panel", kw: ["what if panel", "scenario panel", "sliders"], hi: ["sab slider dikhao", "scenario dikhao"] },

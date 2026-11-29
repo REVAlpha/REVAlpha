@@ -43,6 +43,8 @@ function App() {
   const [saveState, setSaveState] = useState("saved");
   const [copilotTrigger, setCopilotTrigger] = useState(null);
   const [voice, setVoice] = useState({ kind: null, listening: false });
+  const [rowPage, setRowPage] = useState(null);
+  const autoMsgs = useRef([]);
   const [, setTick] = useState(0);
 
   const gridRef = useRef(null); const scrollRef = useRef(null); const barRef = useRef(null); const cellEdRef = useRef(null); const fileRef = useRef(null);
@@ -51,6 +53,7 @@ function App() {
 
   const sheet = wb.sheets.find((s) => s.id === activeId) || wb.sheets[0];
   useEffect(() => { if (!wb.sheets.find((s) => s.id === activeId)) setActiveId(wb.sheets[0].id); }, [wb.sheets, activeId]);
+  useEffect(() => { setRowPage(null); }, [activeId]);
 
   /* ----- derived ----- */
   const engine = useMemo(() => createEngine(wb), [wb.sheets, wb.names]);
@@ -60,6 +63,9 @@ function App() {
   const getGraph = () => { if (graphRef.current.key !== wb.sheets || graphRef.current.names !== wb.names) graphRef.current = { key: wb.sheets, names: wb.names, g: buildDependencyGraph(wb) }; return graphRef.current.g; };
   const graph = needGraph ? getGraph() : null;
   const cfMap = useMemo(() => evalCF(sheet, comp.values), [sheet, comp]);
+  const activeView = (sheet.views || []).find((v) => v.id === sheet.activeView) || null;
+  const needTbl = !!activeView || rowPage !== null || (modal && ["form", "automations", "aifill", "viewcfg"].includes(modal.type));
+  const tbl = useMemo(() => (needTbl ? sheetTable(sheet, comp.values) : null), [needTbl, sheet, comp]);
   const rng = { r1: Math.min(sel.ar, sel.fr), r2: Math.max(sel.ar, sel.fr), c1: Math.min(sel.ac, sel.fc), c2: Math.max(sel.ac, sel.fc) };
   const activeAddr = A(sel.ar, sel.ac);
   const activeCell = sheet.cells[activeAddr];
@@ -162,7 +168,17 @@ function App() {
   const changeLog = (sh, patch) => { const out = []; const ts = Date.now(); for (const [a, val] of Object.entries(patch)) { const before = sh.cells[a] ? sh.cells[a].v ?? "" : ""; const after = val === null ? "" : val.v !== undefined ? val.v : before; if (String(before) !== String(after)) out.push({ ts, sid: sh.id, addr: a, b: String(before).slice(0, 200), a: String(after).slice(0, 200) }); } return out; };
   const withLog = (w, entries) => (entries.length ? { ...w, log: [...(w.log || []), ...entries].slice(-500) } : w);
   const logEvent = (label, sid) => commit((w) => withLog(w, [{ ts: Date.now(), sid: sid || sheet.id, addr: "", b: "", a: label, ev: 1 }]), { noHistory: true });
-  const setCells = (patch, opts, sid) => commit((w) => { const id = sid || sheet.id; const sh = w.sheets.find((x) => x.id === id); return withLog(mapSheet(w, id, (x) => patchCells(x, patch)), opts && opts.noLog ? [] : changeLog(sh, patch)); }, opts);
+  const applyAuto = (sh, patch) => {
+    if (!(sh.automations || []).length) return { patch, notes: null };
+    const changes = []; for (const [a, val] of Object.entries(patch)) { const p = parseA1(a); if (!p) continue; const before = sh.cells[a] ? sh.cells[a].v ?? "" : ""; const after = val === null ? "" : val.v !== undefined ? val.v : before; if (String(before) !== String(after)) changes.push({ r: p.r, c: p.c, before: displayRaw(sh, a, before), after: displayRaw(sh, a, after) }); }
+    if (!changes.length) return { patch, notes: null };
+    const res = runAutomationRules(sh, changes); if (res.msgs.length) autoMsgs.current.push(...res.msgs);
+    const merged = { ...res.extra, ...patch }; return { patch: merged, notes: Object.keys(res.notes).length ? res.notes : null };
+  };
+  const displayRaw = (sh, a, raw) => { const s = (sh.cells[a] || {}).s || {}; if (s.fmt === "date" && /^\d+$/.test(String(raw))) return fmtDate(+raw); return raw; };
+  const flushAutoMsgs = () => { if (autoMsgs.current.length) { const m = autoMsgs.current.splice(0); setTimeout(() => m.forEach((x) => toast("⚡ " + x)), 0); } };
+  const commitCells = (w, id, patch, opts) => { const sh = w.sheets.find((x) => x.id === id); const { patch: full, notes } = opts && opts.noAuto ? { patch, notes: null } : applyAuto(sh, patch); let next = mapSheet(w, id, (x) => { let y = patchCells(x, full); if (notes) y = { ...y, notes: { ...(y.notes || {}), ...notes } }; return y; }); return withLog(next, opts && opts.noLog ? [] : changeLog(sh, full)); };
+  const setCells = (patch, opts, sid) => { commit((w) => commitCells(w, sid || sheet.id, patch, opts), opts); flushAutoMsgs(); };
 
   /* ----- selection helpers ----- */
   const focusGrid = () => { if (gridRef.current) gridRef.current.focus({ preventScroll: true }); };
@@ -186,7 +202,7 @@ function App() {
     const sh = wbRef.current.sheets.find((s) => s.id === sid); const cur = sh.cells[A(r, c)]; const n = normalizeTyped(text, cur && cur.s); if (DATE_FN_RE.test(text) && !(n.s && n.s.fmt)) n.s = { ...(n.s || {}), fmt: "date" };
     const list = sh.validation && sh.validation[A(r, c)];
     if (list && text !== "" && !isFormula(text) && !list.some((o) => o.toLowerCase() === String(text).trim().toLowerCase())) toast(`"${text}" is not in the dropdown list for ${A(r, c)}.`, "warn");
-    commit((w) => { const p = { [A(r, c)]: { v: n.v, s: n.s } }; return withLog(mapSheet(w, sid, (s) => patchCells(s, p)), opts && opts.noLog ? [] : changeLog(w.sheets.find((x) => x.id === sid), p)); }, opts);
+    commit((w) => commitCells(w, sid, { [A(r, c)]: { v: n.v, s: n.s } }, opts), opts); flushAutoMsgs();
   };
   const commitEdit = (dr, dc) => {
     pendingEdit.current = false; const e = edit; if (!e) return;
@@ -403,6 +419,42 @@ function App() {
     return () => { alive = false; };
   }, []);
 
+  /* ----- workspace (views, pages, forms, automations, AI) ----- */
+  const setView = (id) => updSheet((s) => ({ ...s, activeView: id }), { noHistory: true });
+  const addView = (type) => { const t = sheetTable(sheet, values); if (!t) return toast("Add a header row and some data first. Views are built from the table on this sheet.", "warn"); const v = inferView(type, sheet, t); updSheet((s) => ({ ...s, views: [...(s.views || []), v], activeView: v.id })); toast(v.name + " view added. Use the gear to change its columns."); };
+  const openView = (type) => { const v = (sheet.views || []).find((x) => x.type === type); if (v) setView(v.id); else addView(type); };
+  const addRecord = (vals) => {
+    const sh = wbRef.current.sheets.find((s) => s.id === sheet.id); const ur = usedRange(sh); const b = dataBlock(sh, values, null);
+    const lastC = Math.max(ur ? ur.c2 : 0, ...Object.keys(vals).map(Number));
+    let target;
+    commit((w) => {
+      let next = w; let s0 = next.sheets.find((s) => s.id === sheet.id);
+      const below = b ? [b.r2 + 1, b.r2 + 2].some((r) => { for (let c = 0; c <= lastC; c++) { const cl = s0.cells[A(r, c)]; if (cl && cl.v !== "" && cl.v !== undefined) return true; } return false; }) : false;
+      if (!b) target = Math.max(1, ur ? ur.r2 + 1 : 1);
+      else if (!below) target = b.r2 + 1;
+      else { next = structuralChange(next, sheet.id, "row", b.r2, 1); next = mapSheet(next, sheet.id, (s) => reorderRows(s, { r1: b.r2, r2: b.r2 + 1, c1: 0, c2: lastC }, [b.r2 + 1, b.r2])); target = b.r2 + 1; }
+      s0 = next.sheets.find((s) => s.id === sheet.id);
+      const patch = {}; const tmpl = target - 1;
+      for (let c = 0; c <= lastC; c++) { const above = s0.cells[A(tmpl, c)]; if (!above || tmpl < 1) continue; const st = above.s ? { ...above.s } : undefined; if (isFormula(above.v)) patch[A(target, c)] = { v: shiftFormula(above.v, 1, 0), s: st }; else if (st) patch[A(target, c)] = { v: st.type === "checkbox" ? "FALSE" : "", s: st }; const dv = s0.validation && s0.validation[A(tmpl, c)]; if (dv) s0 = { ...s0, validation: { ...s0.validation, [A(target, c)]: dv } }; }
+      next = mapSheet(next, sheet.id, () => s0);
+      for (const [c, v] of Object.entries(vals)) { if (v === "" || v === undefined) continue; const cur = patch[A(target, +c)] || s0.cells[A(target, +c)]; const n = normalizeTyped(String(v), cur && cur.s); patch[A(target, +c)] = { v: n.v, s: n.s || (cur && cur.s) }; }
+      for (const k of Object.keys(patch)) if (patch[k].s === undefined) delete patch[k].s;
+      return commitCells(next, sheet.id, patch, null);
+    });
+    flushAutoMsgs(); return target;
+  };
+  const savePage = (key, body) => updSheet((s) => ({ ...s, pages: { ...(s.pages || {}), [key]: { body, ts: Date.now() } } }));
+  const setPageCell = (r, c, v) => {
+    if (c === 0) { const oldKey = pageKey(sheet, values, r); const pg = (sheet.pages || {})[oldKey]; writeRaw(sheet.id, r, c, v); if (pg && String(v).trim()) commit((w) => mapSheet(w, sheet.id, (s) => { const pages = { ...(s.pages || {}) }; delete pages[oldKey]; pages["k:" + String(v).trim()] = pg; return { ...s, pages }; }), { noHistory: true }); return; }
+    writeRaw(sheet.id, r, c, v);
+  };
+  const applyAIFill = (target, newName, rows) => {
+    const ur = usedRange(sheet); const c = target >= 0 ? target : (ur ? ur.c2 + 1 : 0); const patch = {};
+    if (target < 0) patch[A(0, c)] = { v: newName || "AI suggestion", s: { b: 1, bg: "head" } };
+    for (const x of rows) patch[A(x.row - 1, c)] = { v: String(x.value) };
+    setCells(patch); if (target < 0) updSheet((s) => ({ ...s, colW: { ...s.colW, [c]: 260 } }), { noHistory: true }); logEvent(`AI autofill wrote ${rows.length} rows in column ${colName(c)}`); toast(`AI filled ${rows.length} rows in column ${colName(c)}.`);
+  };
+
   /* ----- action runner (palette, toolbar, copilot) ----- */
   const runAction = (id) => {
     if (id.startsWith("fn:")) return insertFunction(id.slice(3));
@@ -434,6 +486,11 @@ function App() {
       case "snapshot": saveSnapshot("Checkpoint " + (wb.snapshots.length + 1) + " · " + new Date().toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit" })); return setDrawer("snapshots");
       case "diff": { if (!wb.snapshots.length) { setDrawer("snapshots"); return toast("Save a checkpoint first, then make changes and compare.", "warn"); } const last = wb.snapshots[wb.snapshots.length - 1]; setDiffId((d) => (d ? null : last.id)); return setDrawer("snapshots"); }
       case "present": setEdit(null); return setPresent(true);
+      case "view:board": return openView("board"); case "view:calendar": return openView("calendar"); case "view:timeline": return openView("timeline"); case "view:gallery": return openView("gallery"); case "view:grid": return setView("grid");
+      case "page": { if (sel.ar < 1) return toast("Select a data row (not the header) to open it as a page.", "warn"); return setRowPage(sel.ar); }
+      case "form": return sheetTable(sheet, values) ? setModal({ type: "form", preset: {} }) : toast("Add a header row first. The form is built from it.", "warn");
+      case "automations": return sheetTable(sheet, values) ? setModal({ type: "automations" }) : toast("Add a header row first.", "warn");
+      case "aifill": return sheetTable(sheet, values) ? setModal({ type: "aifill" }) : toast("Add a header row and some rows first.", "warn");
       default: return toast("Unknown action " + id, "warn");
     }
   };
@@ -453,6 +510,7 @@ function App() {
       isF ? { label: "Goal Seek…", icon: Target, accent: true, run: () => setModal({ type: "goalseek", defaults: goalDefaults() }) } : null,
       { label: xray ? "Hide Formula X-Ray" : "Formula X-Ray", icon: ScanEye, accent: true, run: () => setXray((v) => !v) },
       diffMap && diffMap.get(activeAddr) ? { label: "Restore cell from checkpoint", icon: RotateCcw, accent: true, run: () => setCells({ [activeAddr]: { v: diffMap.get(activeAddr).before } }) } : null,
+      sel.ar > 0 ? { label: "Open row as page", icon: FileText, accent: true, run: () => setRowPage(sel.ar) } : null,
       { label: (sheet.notes || {})[activeAddr] ? "Edit note…" : "Add note…", icon: StickyNote, run: () => setModal({ type: "note" }) },
       { label: "Edit history for this cell…", icon: ListOrdered, run: () => setModal({ type: "cellhist" }) },
       { label: nameEntry ? `Rename variable “${nameEntry[0]}”…` : "Name this cell (Named Variable)…", icon: Tag, run: () => setModal({ type: "name" }) }, "-",
@@ -742,10 +800,16 @@ function App() {
         </div>
         {xray && xrInfo ? <XRayPanel wb={wb} engine={engine} sid={sheet.id} addr={activeAddr} raw={String(activeRaw)} prec={xrInfo.prec} deps={xrInfo.deps} graph={graph} onJump={jump} onClose={() => setXray(false)} /> : null}
 
+        <ViewBar sheet={sheet} onSelect={setView} onAdd={addView} onEdit={(v) => setModal({ type: "viewcfg", view: v })} onForm={() => runAction("form")} onAutomate={() => runAction("automations")} onAI={() => runAction("aifill")} autoCount={(sheet.automations || []).filter((a) => a.on).length} />
         {/* zone 3: grid + drawer */}
         <div className="relative flex min-h-0 flex-1">
           <div className="flex min-w-0 flex-1 flex-col">
-            <Grid sheet={sheet} comp={comp} sel={sel} editing={edit && edit.sid === sheet.id ? edit : null} editor={editorEl} hlMap={hlMap} xrMap={xrInfo ? xrInfo.map : null} cfMap={cfMap} diffMap={diffMap} hidden={hidden} api={api} gridRef={gridRef} scrollRef={scrollRef} onKeyDown={gridKey} fillPreview={fillPreview} dark={dark} onAddRows={() => { updSheet((s) => ({ ...s, rows: Math.min(100000, s.rows + 1000) }), { noHistory: true }); toast("Added 1,000 rows."); }} />
+            {activeView && tbl ? (<div className="min-h-0 flex-1 bg-slate-50 dark:bg-slate-950">
+              {activeView.type === "board" ? <BoardView sheet={sheet} values={comp.values} tbl={tbl} view={activeView} onOpen={setRowPage} onMove={(r, c, v) => writeRaw(sheet.id, r, c, v)} onNew={(preset) => setModal({ type: "form", preset })} /> : null}
+              {activeView.type === "calendar" ? <CalendarView sheet={sheet} values={comp.values} tbl={tbl} view={activeView} onOpen={setRowPage} onMoveDate={(r, c, d) => { const t = ymd(d); writeRaw(sheet.id, r, c, t.y + "-" + String(t.m + 1).padStart(2, "0") + "-" + String(t.d).padStart(2, "0")); }} onNew={(preset) => setModal({ type: "form", preset })} /> : null}
+              {activeView.type === "timeline" ? <TimelineView sheet={sheet} values={comp.values} tbl={tbl} view={activeView} onOpen={setRowPage} /> : null}
+              {activeView.type === "gallery" ? <GalleryView sheet={sheet} values={comp.values} tbl={tbl} view={activeView} onOpen={setRowPage} onNew={(preset) => setModal({ type: "form", preset })} /> : null}
+            </div>) : activeView ? <div className="flex min-h-0 flex-1 items-center justify-center text-[13px] text-slate-500">This sheet has no table yet. Switch to Grid and add a header row.</div> : <Grid sheet={sheet} comp={comp} sel={sel} editing={edit && edit.sid === sheet.id ? edit : null} editor={editorEl} hlMap={hlMap} xrMap={xrInfo ? xrInfo.map : null} cfMap={cfMap} diffMap={diffMap} hidden={hidden} api={api} gridRef={gridRef} scrollRef={scrollRef} onKeyDown={gridKey} fillPreview={fillPreview} dark={dark} onAddRows={() => { updSheet((s) => ({ ...s, rows: Math.min(100000, s.rows + 1000) }), { noHistory: true }); toast("Added 1,000 rows."); }} />}
             {chartDock === "bottom" && (sheet.charts || []).length ? (
               <div className="flex max-h-[300px] shrink-0 gap-3 overflow-x-auto border-t border-slate-200 bg-slate-50 p-3 dark:border-slate-800 dark:bg-slate-950 hm-scroll">
                 {sheet.charts.map((ch) => <div key={ch.id} className="w-[380px] shrink-0"><ChartCard sheet={sheet} comp={comp} chart={ch} dark={dark} height={190} onUpdate={(p) => updSheet((s) => ({ ...s, charts: s.charts.map((c) => (c.id === ch.id ? { ...c, ...p } : c)) }))} onDelete={() => updSheet((s) => ({ ...s, charts: s.charts.filter((c) => c.id !== ch.id) }))} /></div>)}
@@ -798,6 +862,13 @@ function App() {
       {modal && modal.type === "validation" ? <ValidationModal range={rangeA1(rng)} current={sheet.validation[activeAddr]} onClose={() => setModal(null)} onClear={() => { updSheet((s) => { const v = { ...s.validation }; forSel((r, c, a) => { delete v[a]; }); return { ...s, validation: v }; }); setModal(null); }} onSave={(list) => { updSheet((s) => { const v = { ...s.validation }; forSel((r, c, a) => { v[a] = list; }); return { ...s, validation: v }; }); toast("Dropdown added to " + rangeA1(rng) + "."); }} /> : null}
       {modal && modal.type === "note" ? <NoteModal addr={activeAddr} current={(sheet.notes || {})[activeAddr]} onClose={() => setModal(null)} onSave={(t) => { const a = activeAddr; updSheet((s) => { const n = { ...(s.notes || {}) }; if (t.trim()) n[a] = { t: t.trim(), ts: Date.now() }; else delete n[a]; return { ...s, notes: n }; }); toast(t.trim() ? "Note saved on " + a + "." : "Note removed."); }} /> : null}
       {modal && modal.type === "cellhist" ? <CellHistoryModal addr={activeAddr} entries={(wb.log || []).filter((x) => x.sid === sheet.id && x.addr === activeAddr)} onClose={() => setModal(null)} onRestore={(v) => { writeRaw(sheet.id, sel.ar, sel.ac, v); setModal(null); toast("Restored the earlier value of " + activeAddr + "."); }} /> : null}
+      {modal && modal.type === "viewcfg" && tbl ? <ViewConfigModal sheet={sheet} tbl={tbl} view={modal.view} onClose={() => setModal(null)} onSave={(v) => updSheet((s) => ({ ...s, views: s.views.map((x) => (x.id === v.id ? v : x)) }))} onDelete={(id) => updSheet((s) => ({ ...s, views: s.views.filter((x) => x.id !== id), activeView: s.activeView === id ? "grid" : s.activeView }))} /> : null}
+      {modal && modal.type === "form" && tbl ? <FormModal sheet={sheet} values={comp.values} tbl={tbl} preset={modal.preset} onClose={() => setModal(null)} onSubmit={(vals) => { const r = addRecord(vals); toast("Added as row " + (r + 1) + "."); }} /> : null}
+      {modal && modal.type === "automations" && tbl ? <AutomationsModal sheet={sheet} tbl={tbl} onClose={() => setModal(null)} onSave={(list) => { updSheet((s) => ({ ...s, automations: list })); toast(list.filter((a) => a.on).length + " automation(s) active on " + sheet.name + "."); }} /> : null}
+      {modal && modal.type === "aifill" && tbl ? <AIFillModal sheet={sheet} values={comp.values} tbl={tbl} onClose={() => setModal(null)} onApply={applyAIFill} /> : null}
+      {rowPage !== null && tbl ? <RowPage sheet={sheet} values={comp.values} tbl={tbl} r={rowPage} onClose={() => setRowPage(null)} onSetCell={setPageCell} onSaveBody={savePage}
+        onJump={(r) => { setRowPage(null); setView("grid"); jump(sheet.id, A(r, 0)); }}
+        onPrev={() => { const i = tbl.rows.findIndex((x) => x.r === rowPage); if (i > 0) setRowPage(tbl.rows[i - 1].r); }} onNext={() => { const i = tbl.rows.findIndex((x) => x.r === rowPage); if (i >= 0 && i < tbl.rows.length - 1) setRowPage(tbl.rows[i + 1].r); }} /> : null}
       {modal && modal.type === "split" ? <SplitModal sample={modal.sample} onClose={() => setModal(null)} onApply={doSplit} /> : null}
       {modal && modal.type === "whatsapp" ? <WhatsAppModal text={modal.text} onClose={() => setModal(null)} onCopy={() => { copyText(modal.text).then((ok) => toast(ok ? "Copied. Paste it into WhatsApp." : "Copy was blocked. Select the text on the right and copy it.", ok ? undefined : "warn")); }} /> : null}
       {modal && modal.type === "confirm" ? <ConfirmModal title={modal.title} body={modal.body} confirm={modal.confirm} danger={modal.danger} onConfirm={modal.run} onClose={() => setModal(null)} /> : null}

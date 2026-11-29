@@ -57,7 +57,7 @@ function CommandPalette({ onClose, onRun, customWords, setCustomWords, initialQu
   const key = (e) => {
     if (e.key === "ArrowDown") { e.preventDefault(); setIdx((i) => Math.min(results.length - 1, i + 1)); }
     else if (e.key === "ArrowUp") { e.preventDefault(); setIdx((i) => Math.max(0, i - 1)); }
-    else if (e.key === "Enter") { e.preventDefault(); if (results[idx]) run(results[idx].a); }
+    else if (e.key === "Enter") { e.preventDefault(); const live = e.currentTarget.value === q ? results : searchActions(e.currentTarget.value, customWords); const pick = live[e.currentTarget.value === q ? idx : 0]; if (pick) run(pick.a); }
     else if (e.key === "Escape") { e.preventDefault(); onClose(); }
   };
   const saveWord = () => { const w = word.trim(); if (!w) return; setCustomWords({ ...customWords, [w.toLowerCase()]: target }); setWord(""); setAdding(false); setQ(w); };

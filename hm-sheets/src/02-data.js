@@ -95,13 +95,48 @@ function makeStarterWorkbook() {
   const s2 = { id: "s_summary", name: "Management Summary", cells: ms, colW: { 0: 230, 1: 170, 2: 110, 3: 90, 4: 100, 5: 150 }, rowH: { 0: 34 }, rows: 1000, cols: 26, freezeRow: false, freezeCol: false, notes: { B5: { t: "Drag this slider to test occupancy scenarios. Goal Seek can solve it for a revenue target.", ts: 0 } },
     cf: [], validation: { B28: rows.map((r) => r[0]) }, sliders: { B5: { min: 0.5, max: 0.95, step: 0.01 } }, filter: null,
     charts: [{ id: "ch2", type: "donut", range: "A20:B25", title: "Net Revenue by City", show: null }] };
+  // Revenue Actions: a Notion-style task database for views, pages, forms and automations
+  const t = {}; const TH = { b: 1, bg: "head" };
+  ["Task", "Property", "Owner", "Status", "Priority", "Start", "Due", "Impact (₹)", "Done", "Completed"].forEach((h, c) => setCell(t, A(0, c), h, TH));
+  const tasks = [
+    ["Raise weekend BAR by 8%", "Juhu Shoreline Hotel", "Revenue Manager", "In progress", "High", "2026-11-24", "2026-12-02", 450000, false, ""],
+    ["Launch direct-booking offer", "Lonavala Hills Retreat", "Marketing", "To do", "High", "2026-12-01", "2026-12-12", 300000, false, ""],
+    ["Fix rate parity on two OTAs", "Khandala Valley Resort", "Revenue Manager", "In progress", "High", "2026-11-26", "2026-11-30", 180000, false, ""],
+    ["Christmas package pricing", "Candolim Sands Resort", "Sales", "To do", "Medium", "2026-12-03", "2026-12-15", 520000, false, ""],
+    ["Renegotiate OTA commission", "Amer View Inn", "GM", "To do", "Medium", "2026-12-05", "2026-12-20", 150000, false, ""],
+    ["Refresh OTA photos and content", "Fateh Sagar Courtyard", "Marketing", "Done", "Low", "2026-11-10", "2026-11-21", 90000, true, "2026-11-21"],
+    ["Corporate rate contracts 2027", "Andheri Business Suites", "Sales", "In progress", "High", "2026-11-18", "2026-12-10", 800000, false, ""],
+    ["Wedding season block pricing", "Lake Pichola Heritage Palace", "Revenue Manager", "Done", "High", "2026-11-03", "2026-11-17", 1200000, true, "2026-11-17"],
+  ];
+  const ds = (iso) => String(parseDateText(iso));
+  tasks.forEach((row, i) => {
+    const r = i + 1;
+    setCell(t, A(r, 0), row[0]); setCell(t, A(r, 1), row[1]); setCell(t, A(r, 2), row[2]);
+    setCell(t, A(r, 3), row[3], { type: "status" }); setCell(t, A(r, 4), row[4], { type: "status" });
+    setCell(t, A(r, 5), ds(row[5]), { fmt: "date" }); setCell(t, A(r, 6), ds(row[6]), { fmt: "date" });
+    setCell(t, A(r, 7), String(row[7]), { fmt: "inr" }); setCell(t, A(r, 8), row[8] ? "TRUE" : "FALSE", { type: "checkbox", al: "c" });
+    if (row[9]) setCell(t, A(r, 9), ds(row[9]), { fmt: "date" }); else setCell(t, A(r, 9), "", { fmt: "date" });
+  });
+  const tv = {}; for (let r = 1; r <= 40; r++) { tv["D" + (r + 1)] = ["To do", "In progress", "Done"]; tv["E" + (r + 1)] = ["High", "Medium", "Low"]; }
+  const s3 = { id: "s_actions", name: "Revenue Actions", cells: t, notes: {}, colW: { 0: 250, 1: 200, 2: 140, 3: 110, 4: 90, 5: 108, 6: 108, 7: 120, 8: 70, 9: 112 }, rowH: {}, rows: 1000, cols: 26, freezeRow: true, freezeCol: true,
+    cf: [], validation: tv, sliders: {}, filter: null, charts: [],
+    views: [
+      { id: "v_board", type: "board", name: "Board", groupBy: 3, title: 0, fields: [1, 2, 4, 6, 7] },
+      { id: "v_cal", type: "calendar", name: "Calendar", date: 6, title: 0, fields: [1, 3] },
+      { id: "v_time", type: "timeline", name: "Timeline", start: 5, end: 6, title: 0, fields: [3], colorBy: 3 },
+    ],
+    activeView: "v_board",
+    pages: { "k:Raise weekend BAR by 8%": { body: "## Why\nWeekend pickup at Juhu is 12 points ahead of last year while BAR is flat.\n\n## Plan\n[x] Pull comp-set weekend rates\n[x] Check last 4 weekends' pickup\n[ ] Push +8% on Fri–Sat BAR in the channel manager\n[ ] Review pickup after 7 days\n\n> Owner: Revenue Manager. Revert if weekend pickup slows below last year.", ts: 0 } },
+    automations: [{ id: "au1", on: true, when: { c: 3, op: "becomes", value: "Done" }, then: [{ type: "set", c: 8, value: "TRUE" }, { type: "set", c: 9, value: "today" }, { type: "notify", value: "Marked done. Completed date stamped." }] }],
+  };
+  s1.views = [{ id: "v_pboard", type: "board", name: "Status board", groupBy: 11, title: 1, fields: [2, 4, 5, 10] }, { id: "v_pgal", type: "gallery", name: "Gallery", title: 1, fields: [2, 3, 4, 7, 10, 11] }];
   return {
-    version: 2, title: "HM Portfolio Workbook — Nov 2026", sheets: [s1, s2], activeSheet: s1.id,
+    version: 2, title: "HM Portfolio Workbook — Nov 2026", sheets: [s1, s2, s3], activeSheet: s1.id,
     names: { OTACommission: { sheet: s2.id, ref: "B4" }, TargetOcc: { sheet: s2.id, ref: "B5" }, DaysInMonth: { sheet: s2.id, ref: "B6" } },
     snapshots: [], log: [],
   };
 }
-function makeBlankSheet(name) { return { id: "s_" + uid(), name, cells: {}, notes: {}, colW: {}, rowH: {}, rows: 1000, cols: 26, freezeRow: false, freezeCol: false, cf: [], validation: {}, sliders: {}, filter: null, charts: [] }; }
+function makeBlankSheet(name) { return { id: "s_" + uid(), name, cells: {}, notes: {}, views: [], activeView: "grid", pages: {}, automations: [], colW: {}, rowH: {}, rows: 1000, cols: 26, freezeRow: false, freezeCol: false, cf: [], validation: {}, sliders: {}, filter: null, charts: [] }; }
 function makeBlankWorkbook() { const s = makeBlankSheet("Sheet1"); return { version: 2, title: "Untitled Workbook", sheets: [s], activeSheet: s.id, names: {}, snapshots: [], log: [] }; }
 
 const LS = {
@@ -112,7 +147,7 @@ const LS = {
 function validWorkbook(w) { return w && Array.isArray(w.sheets) && w.sheets.length && w.sheets.every((s) => s && s.id && s.name && s.cells && typeof s.cells === "object"); }
 function normalizeWorkbook(w) {
   const out = { version: 2, title: w.title || "Untitled Workbook", names: w.names || {}, snapshots: Array.isArray(w.snapshots) ? w.snapshots : [], log: Array.isArray(w.log) ? w.log.slice(-500) : [], activeSheet: w.activeSheet };
-  out.sheets = w.sheets.map((s) => { const o = { colW: {}, rowH: {}, rows: 1000, cols: 26, freezeRow: false, freezeCol: false, cf: [], validation: {}, sliders: {}, notes: {}, filter: null, charts: [], ...s }; o.rows = Math.max(o.rows || 0, 1000); if (!o.notes) o.notes = {}; return o; });
+  out.sheets = w.sheets.map((s) => { const o = { colW: {}, rowH: {}, rows: 1000, cols: 26, freezeRow: false, freezeCol: false, cf: [], validation: {}, sliders: {}, notes: {}, filter: null, charts: [], views: [], activeView: "grid", pages: {}, automations: [], ...s }; o.rows = Math.max(o.rows || 0, 1000); if (!o.notes) o.notes = {}; return o; });
   if (!out.sheets.find((s) => s.id === out.activeSheet)) out.activeSheet = out.sheets[0].id;
   return out;
 }
